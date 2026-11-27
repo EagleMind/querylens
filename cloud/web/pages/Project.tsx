@@ -288,6 +288,7 @@ function draftOf(s: ProjectSettings): Draft {
     largeRows: String(s.largeRows),
     chatty: String(s.chatty),
     liveSampleRate: String(Math.round(s.liveSampleRate * 1000) / 10),
+    resendMs: String(Math.round((s.resendMs / 60_000) * 10) / 10),
   }
 }
 
@@ -327,6 +328,7 @@ function Thresholds({ project, onSaved }: { project: Project; onSaved: (p: Proje
         largeRows: Number(draft.largeRows),
         chatty: Number(draft.chatty),
         liveSampleRate: Number(draft.liveSampleRate) / 100,
+        resendMs: Number(draft.resendMs) * 60_000,
       })
       onSaved({ ...project, settings })
       setDraft(draftOf(settings))
@@ -361,6 +363,11 @@ function Thresholds({ project, onSaved }: { project: Project; onSaved: (p: Proje
           In production, the SDK also sends
           <Inline id="liveSampleRate" label="Share of requests without problems sent, percent" value={draft.liveSampleRate} onChange={set('liveSampleRate')} step={0.1} />
           % of the requests without a problem, for the live feed.
+        </p>
+        <p className={line}>
+          The same problem on the same route is sent again at most every
+          <Inline id="resendMs" label="Minutes between two sends of the same problem" value={draft.resendMs} onChange={set('resendMs')} step={0.5} />
+          minutes; the runs in between still count.
         </p>
       </div>
       <ErrorNote error={error} />

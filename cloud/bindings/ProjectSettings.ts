@@ -23,4 +23,9 @@ largeRows: number,
 /**
  * Share of requests *without* problems the SDK sends anyway, for the live feed (0–1).
  */
-liveSampleRate: number, };
+liveSampleRate: number, 
+/**
+ * A request with a problem is sent again, for the same route and problem, at most this
+ * often, ms: the runs in between only count towards the statistics.
+ */
+resendMs: number, };

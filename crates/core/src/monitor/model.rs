@@ -51,11 +51,14 @@ pub struct ProjectSettings {
     pub large_rows: f64,
     /// Share of requests *without* problems the SDK sends anyway, for the live feed (0–1).
     pub live_sample_rate: f64,
+    /// A request with a problem is sent again, for the same route and problem, at most this
+    /// often, ms: the runs in between only count towards the statistics.
+    pub resend_ms: f64,
 }
 
 impl Default for ProjectSettings {
     fn default() -> Self {
-        Self { slow_ms: 100.0, loop_min: 5, chatty: 50, large_rows: 1000.0, live_sample_rate: 0.05 }
+        Self { slow_ms: 100.0, loop_min: 5, chatty: 50, large_rows: 1000.0, live_sample_rate: 0.05, resend_ms: 600_000.0 }
     }
 }
 

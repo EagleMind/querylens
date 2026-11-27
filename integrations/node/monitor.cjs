@@ -37,13 +37,13 @@ const QUEUE_ITEMS = 200;
 const QUEUE_BYTES = 4 * 1024 * 1024;
 const MAX_SHAPES = 1000;
 const SCRUB_CACHE = 500;
-/** At most one sent transaction per route and problem in this window. */
-const RATE_WINDOW_MS = 30_000;
 /** Lines of code whose source is sent, per process, and read per flush. */
 const MAX_SOURCE_ORIGINS = 5000;
 const SOURCES_PER_FLUSH = 50;
 
-const DEFAULT_CONFIG = { slowMs: 100, loopMin: 5, chatty: 50, largeRows: 1000, liveSampleRate: 0.05 };
+// Until the backend's first reply brings the project's settings. `resendMs`: a request with a
+// problem is sent again, for the same route and problem, at most this often.
+const DEFAULT_CONFIG = { slowMs: 100, loopMin: 5, chatty: 50, largeRows: 1000, liveSampleRate: 0.05, resendMs: 600_000 };
 
 const RELEASE_VARS = [
   'QUERYLENS_RELEASE',
@@ -320,7 +320,7 @@ function createMonitor(options, env = process.env) {
       if (found.length > 0) {
         const signature = `${t.name}|${found.join(',')}`;
         const last = lastSent.get(signature) || 0;
-        if (Date.now() - last >= RATE_WINDOW_MS) {
+        if (Date.now() - last >= (Number(config.resendMs) >= 0 ? Number(config.resendMs) : DEFAULT_CONFIG.resendMs)) {
           if (lastSent.size >= 1000) lastSent.clear();
           lastSent.set(signature, Date.now());
           send = true;

@@ -44,6 +44,7 @@ export const DEFAULT_SETTINGS: ProjectSettings = {
   chatty: 50,
   largeRows: 1000,
   liveSampleRate: 0.05,
+  resendMs: 600_000,
 }
 
 /** Latest events kept per issue. */
@@ -405,6 +406,8 @@ export class Project extends DurableObject<Env> {
     next.chatty = Math.round(num(patch.chatty, 2, 100_000) ?? next.chatty)
     next.largeRows = num(patch.largeRows, 1, 1e9) ?? next.largeRows
     next.liveSampleRate = num(patch.liveSampleRate, 0, 1) ?? next.liveSampleRate
+    // From 5 seconds (as good as every request) to a day.
+    next.resendMs = Math.round(num(patch.resendMs, 5_000, 86_400_000) ?? next.resendMs)
     this.setMeta('settings', JSON.stringify(next))
     return next
   }

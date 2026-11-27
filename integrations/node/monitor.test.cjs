@@ -100,6 +100,23 @@ test('the same problem on the same route is sent once per window', async () => {
   assert.equal(backend.bodies[0].filter((i) => i.type === 'transaction').length, 1);
 });
 
+test("the project's resend window, from the backend's reply, decides how often a problem is sent again", async () => {
+  const backend = fakeBackend({ status: 202, body: '{"accepted":true,"config":{"resendMs":0}}' });
+  const m = createMonitor({ dsn: DSN, sampleRate: 0, send: backend.send }, {});
+  const slow = () => {
+    const t = m.startTransaction('GET /slow');
+    m.record(t, q('SELECT pg_sleep(1)', { durationMs: 900 }));
+    m.endTransaction(t);
+  };
+  slow();
+  await m.flush();
+  // The reply set the window to 0: from now on every run is sent.
+  slow();
+  slow();
+  await m.flush();
+  assert.equal(backend.bodies[1].filter((i) => i.type === 'transaction').length, 2);
+});
+
 test('sendValues sends SQL and parameters as they are', async () => {
   const backend = fakeBackend();
   const m = createMonitor({ dsn: DSN, sendValues: true, sampleRate: 1, send: backend.send }, {});
