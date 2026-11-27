@@ -537,6 +537,11 @@ export class Project extends DurableObject<Env> {
 
   // ───────────────────────────── ingest ─────────────────────────────
 
+  /** Cheap pre-body check; `ingest()` repeats it after the body is read. */
+  authorize(key: string): boolean {
+    return this.backendFor(key) !== null
+  }
+
   /** One SDK envelope: evaluate, remember, broadcast. Answers with the settings the SDK filters by. */
   async ingest(key: string, body: string): Promise<IngestResult> {
     const backend = this.backendFor(key)
@@ -1286,7 +1291,12 @@ export class Project extends DurableObject<Env> {
     const { 0: client, 1: server } = new WebSocketPair()
     this.ctx.acceptWebSocket(server)
     server.send(JSON.stringify({ type: 'hello', connections: this.ctx.getWebSockets().length }))
-    return new Response(null, { status: 101, webSocket: client })
+    const protocol = request.headers.get('sec-websocket-protocol')?.split(',')[0]?.trim()
+    return new Response(null, {
+      status: 101,
+      webSocket: client,
+      headers: protocol ? { 'Sec-WebSocket-Protocol': protocol } : undefined,
+    })
   }
 
   async webSocketMessage(): Promise<void> {
