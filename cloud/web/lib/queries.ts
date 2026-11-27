@@ -223,3 +223,19 @@ export function summarizeSql(sql: string): string {
 export function isHousekeeping(sql: string): boolean {
   return /^\s*(?:set|start|begin|commit|rollback|savepoint|release|show|use)\b/i.test(sql)
 }
+
+/**
+ * Where a statement came from, when no line of the app's code was on the stack: the ORM or
+ * driver's own statements (a new connection's `SET time_zone`, a transaction's BEGIN) or code
+ * outside the project (a library, a timer).
+ */
+export function noOriginLabel(statement: CapturedStatement): string {
+  return isHousekeeping(statement.sql) ? 'Run by your ORM or driver' : 'No line of your code'
+}
+
+/** The sentence behind `noOriginLabel`. */
+export function noOriginReason(statement: CapturedStatement): string {
+  return isHousekeeping(statement.sql)
+    ? 'your ORM or driver ran it on its own (setting up a connection or a transaction), with none of your code on the stack.'
+    : 'none of your code was on the stack when it ran (a library, a timer, or code outside the project directory).'
+}

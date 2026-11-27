@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Sequelize**: statements Sequelize runs on its own now get the line of your code whose call
+  needed them. That covers the `SET time_zone` on each new MySQL connection, a pool's
+  validation query, and the BEGIN/COMMIT of a managed transaction. They used to show up with
+  no line of your code.
+- A problem is sent again at most once per project-set window (`resendMs`, 10 minutes by
+  default), instead of every 30 seconds.
+
 ## 0.3.0
 
 Upgrading from 0.2.0 needs no change in your app. The new drivers are picked up as soon as

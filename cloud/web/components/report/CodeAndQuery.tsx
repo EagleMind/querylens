@@ -8,10 +8,12 @@ import { CodeSnippet } from '@/components/Code'
 import { CodeBlock, CopyButton } from '@/components/common'
 import { Pairs, ReportCard } from '@/components/report/ReportCard'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
-import { STATEMENT_ACTION, type LiveQuery, mongoCommand, valuesSent } from '@/lib/queries'
+import { STATEMENT_ACTION, type LiveQuery, mongoCommand, noOriginReason, valuesSent } from '@/lib/queries'
 import { fmtCount } from '@/lib/format'
 
 /** Every line that ran the query, from its issues (counted across requests), this one first. */
+const capitalize = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
+
 function linesOf(q: LiveQuery, details: IssueDetail[]): { origin: string; count: number }[] {
   const counts = new Map<string, number>()
   for (const d of details) for (const o of d.origins) counts.set(o.origin, Math.max(counts.get(o.origin) ?? 0, o.count))
@@ -49,7 +51,7 @@ export function CodeCard({ q, source, details }: { q: LiveQuery; source: SourceS
           <CopyButton value={origin} label="Copy location" />
         </div>
       ) : (
-        <p className="text-sm text-muted-foreground">No line of your code was on the stack when it ran.</p>
+        <p className="text-sm text-muted-foreground">{capitalize(noOriginReason(q.statement))}</p>
       )}
       {source && <CodeSnippet snippet={source} />}
     </ReportCard>

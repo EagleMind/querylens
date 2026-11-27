@@ -76,6 +76,10 @@ export function DocsPage({ projects }: { projects: Project[] }) {
               inside <Code>withTransaction()</Code>, from your code.
             </li>
             <li>
+              <span className="font-medium">Your ORM ran it on its own</span>, like the <Code>SET time_zone</Code> Sequelize sends on each new
+              connection. Since querylens-node 0.4, Sequelize’s get the line whose call needed them.
+            </li>
+            <li>
               <span className="font-medium">TypeScript or a bundler</span>: lines point at the compiled file. Run Node with{' '}
               <Code>--enable-source-maps</Code> so they point at your sources.
             </li>

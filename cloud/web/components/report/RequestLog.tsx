@@ -7,7 +7,7 @@ import { ChevronRightIcon } from 'lucide-react'
 import { ReportCard } from '@/components/report/ReportCard'
 import { Sql } from '@/components/Sql'
 import { FINDING_KINDS, fmtCount, fmtExact, fmtMs } from '@/lib/format'
-import { type LiveQuery, STORED_STATEMENT_LIMIT } from '@/lib/queries'
+import { type LiveQuery, STORED_STATEMENT_LIMIT, noOriginLabel } from '@/lib/queries'
 import { type EventLog, type LogLine } from '@/lib/report'
 import { href, onLinkClick } from '@/lib/router'
 import { cn } from '@/lib/utils'
@@ -53,7 +53,7 @@ function Statement({ line, current }: { line: Extract<LogLine, { type: 'statemen
   const meta = (
     <span className={cn('col-start-3 col-end-5 flex flex-wrap items-center gap-x-2 gap-y-1 font-sans text-[11px]', mine ? 'text-foreground/80' : 'text-muted-foreground')}>
       {mine && <span className="font-medium text-foreground">This query.</span>}
-      <span className="font-mono">{s.origin ?? 'no line of your code'}</span>
+      {s.origin ? <span className="font-mono">{s.origin}</span> : <span>{noOriginLabel(s).toLowerCase()}</span>}
       <span>connection #{s.conn}</span>
       {line.kinds.map((k) => (
         <span key={k} className="rounded border px-1.5 py-px font-medium">

@@ -8,7 +8,7 @@ import type { ProjectSettings } from '../../bindings/ProjectSettings'
 import type { SuggestionSeverity } from '../../bindings/SuggestionSeverity'
 import type { SuggestionState } from '../../shared/api'
 import { fmtCount, fmtExact, fmtMs } from '../../shared/format.ts'
-import { type LiveQuery, type LiveRequest, mongoCommand, valuesSent } from './queries.ts'
+import { type LiveQuery, type LiveRequest, mongoCommand, noOriginReason, valuesSent } from './queries.ts'
 
 const SEVERITY_RANK: Record<SuggestionSeverity, number> = { high: 2, medium: 1, low: 0 }
 
@@ -244,7 +244,7 @@ export function missingParts(q: LiveQuery, source: unknown, ai: SuggestionState 
     out.push({
       key: 'line-of-code',
       what: 'The line of your code',
-      why: 'none of your code was on the stack when it ran (a library, a timer, or code outside the project directory).',
+      why: noOriginReason(q.statement),
     })
   } else if (source === null) {
     out.push({ key: 'source-context', what: 'Your code around that line', why: 'source context is off in the SDK.' })

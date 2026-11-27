@@ -44,6 +44,7 @@ import {
   groupByShape,
   groupKey,
   isHousekeeping,
+  noOriginLabel,
   mergeRequests,
   slowestRuns,
   slowestShapes,
@@ -152,7 +153,7 @@ function CodeCell({ q, findings, muted, failed }: { q: LiveQuery; findings: Live
               <span className="min-w-0 shrink-0 font-medium">{splitOrigin(s.origin).file}</span>
             </>
           ) : (
-            <span className="truncate text-muted-foreground italic">No line of your code</span>
+            <span className="truncate text-muted-foreground italic">{noOriginLabel(s)}</span>
           )}
         </a>
       </div>

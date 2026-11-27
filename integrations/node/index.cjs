@@ -27,6 +27,7 @@ const { patchPg, rowCount } = require('./drivers/pg.cjs');
 const { patchMysql2, mysqlRows } = require('./drivers/mysql2.cjs');
 const { patchPostgres, postgresRows, postgresQueryFile } = require('./drivers/postgres.cjs');
 const { patchDrizzle } = require('./drivers/drizzle.cjs');
+const { patchSequelize } = require('./drivers/sequelize.cjs');
 const { packageRoot, patchBuilds } = require('./drivers/builds.cjs');
 const neon = require('./drivers/neon.cjs');
 const planetscale = require('./drivers/planetscale.cjs');
@@ -48,6 +49,9 @@ const PACKAGES = [
   { name: 'sqlite3', patch: sqlite.patchSqlite3 },
   { name: 'mongodb', patch: patchMongodb },
   { name: 'mongoose', patch: patchMongoose },
+  // Not a driver: gives the statements Sequelize runs on its own the app's line.
+  { name: 'sequelize', patch: patchSequelize },
+  { name: '@sequelize/core', patch: patchSequelize },
 ];
 
 /**
@@ -246,4 +250,4 @@ function flush() {
   return sdk ? sdk.flush() : Promise.resolve();
 }
 
-module.exports = { init, flush, withTransaction, routeOf, paramText, errorText, rowCount, _internal: { patchPg, patchPool, patchMysql2, patchPostgres, patchDrizzle, patchNeon: neon.patchNeon, patchPlanetScale: planetscale.patchPlanetScale, patchLibsql: libsql.patchLibsql, ...sqlite, patchMongodb, patchMongoose, mysqlRows, postgresRows, siteOf, lazySite, operations, requestContext, activeMonitor } };
+module.exports = { init, flush, withTransaction, routeOf, paramText, errorText, rowCount, _internal: { patchPg, patchPool, patchMysql2, patchPostgres, patchDrizzle, patchSequelize, patchNeon: neon.patchNeon, patchPlanetScale: planetscale.patchPlanetScale, patchLibsql: libsql.patchLibsql, ...sqlite, patchMongodb, patchMongoose, mysqlRows, postgresRows, siteOf, lazySite, operations, requestContext, activeMonitor } };

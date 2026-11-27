@@ -525,3 +525,47 @@ test('mysql2 pool: queries waiting for a connection stay in their request', asyn
   }
   assert.deepEqual(recorded.sort(), ['job:a select a', 'job:b select b', 'job:c select c1', 'job:c select c2', 'job:d select d1', 'job:d select d2']);
 });
+
+/**
+ * A stand-in for Sequelize, compiled as if it were in node_modules: `query` gets a connection
+ * from a pool that opens it from a timer (no app frame on the stack) and sets it up with a
+ * statement of its own, like Sequelize's `SET time_zone` on each new MySQL connection.
+ */
+function fakeSequelize(run) {
+  const source = `
+    class Sequelize {
+      async query(sql) {
+        const conn = await this.acquire();
+        return conn(sql);
+      }
+      acquire() {
+        return new Promise((ok) => setTimeout(() => {
+          run("SET time_zone = '+00:00'");
+          ok(run);
+        }, 1));
+      }
+    }
+    Sequelize.Sequelize = Sequelize;
+    return Sequelize;`;
+  const filename = path.join(__dirname, 'node_modules', 'sequelize', 'fake.cjs');
+  return vm.compileFunction(source, ['run'], { filename })(run);
+}
+
+test('sequelize: statements it runs on its own get the line that called it', async () => {
+  const recorded = [];
+  const run = (sql) => {
+    recorded.push({ sql, origin: sdk._internal.lazySite() });
+    return Promise.resolve([]);
+  };
+  const Sequelize = sdk._internal.patchSequelize(fakeSequelize(run));
+  const db = new Sequelize();
+
+  await db.query('SELECT 1');
+  const line = here(-1);
+
+  assert.deepEqual(recorded.map((q) => [q.sql, q.origin()]), [
+    ["SET time_zone = '+00:00'", line],
+    ['SELECT 1', line],
+  ]);
+  assert.strictEqual(sdk._internal.patchSequelize(Sequelize), Sequelize, 'patching twice is a no-op');
+});
