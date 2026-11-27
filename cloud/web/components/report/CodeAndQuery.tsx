@@ -8,7 +8,7 @@ import { CodeSnippet } from '@/components/Code'
 import { CodeBlock, CopyButton } from '@/components/common'
 import { Pairs, ReportCard } from '@/components/report/ReportCard'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
-import { STATEMENT_ACTION, type LiveQuery, mongoCommand, noOriginReason, valuesSent } from '@/lib/queries'
+import { STATEMENT_ACTION, type LiveQuery, describeProfile, mongoCommand, noOriginReason, valueSlots, valuesSent } from '@/lib/queries'
 import { fmtCount } from '@/lib/format'
 
 /** Every line that ran the query, from its issues (counted across requests), this one first. */
@@ -63,6 +63,9 @@ export function QueryCard({ q, tables }: { q: LiveQuery; tables: string[] | unde
   const sent = valuesSent(s)
   const mongo = mongoCommand(s.sql) !== null
   const action = STATEMENT_ACTION[q.type]
+  // Each `?` / `$n` with what its value was like, when the SDK sent profiles instead of values.
+  const slots = valueSlots(s.sql)
+  const profiled = (s.vp ?? []).flatMap((p, i) => (p ? ([[slots[i] ?? `#${i + 1}`, p]] as const) : []))
   return (
     <ReportCard
       label={mongo ? 'The command' : 'The query'}
@@ -70,12 +73,32 @@ export function QueryCard({ q, tables }: { q: LiveQuery; tables: string[] | unde
         <div className="grid gap-4">
           <Pairs
             items={[
-              ['Values', sent ? (s.params.length ? `${s.params.length} sent, below` : 'None') : 'Kept in your app: the SDK sends the query without them, and a hash to tell runs apart'],
+              ['Values', sent ? (s.params.length ? `${s.params.length} sent, below` : 'None') : profiled.length ? 'Kept in your app: what they were like is below' : 'Kept in your app: the SDK sends the query without them, and a hash to tell runs apart'],
               ['Reads or writes', `${action === 'read' ? 'Reads' : action === 'write' ? 'Writes' : 'Other'} (${q.verb})`],
               ...(tables?.length ? ([[mongo ? 'Collections' : 'Tables', <span className="font-mono text-xs">{tables.join(', ')}</span>]] as [string, React.ReactNode][]) : []),
               ['Grouped with', 'Every run of this same query, whatever its values: the history and problems are about all of them'],
             ]}
           />
+          {!sent && profiled.length > 0 && (
+            <div className="overflow-hidden rounded-md border">
+              <Table>
+                <TableHeader className="bg-muted/40">
+                  <TableRow className="hover:bg-transparent">
+                    <TableHead className="w-20">Value</TableHead>
+                    <TableHead>What it was like</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {profiled.map(([slot, p], i) => (
+                    <TableRow key={i}>
+                      <TableCell className="font-mono text-xs text-muted-foreground">{slot}</TableCell>
+                      <TableCell className={p.w === 'start' || p.w === 'both' ? 'text-xs font-medium text-warning' : 'text-xs'}>{describeProfile(p)}</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          )}
           {sent && s.params.length > 0 && (
             <div className="overflow-hidden rounded-md border">
               <Table>

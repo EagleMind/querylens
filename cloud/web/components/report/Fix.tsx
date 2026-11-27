@@ -1,5 +1,5 @@
 // Card 3: what to do. The one fix that covers the most serious problems (saying which), with
-// the AI change and the fix prompt. Without a ready-made fix: the next step for a slow query,
+// the AI change and the fix prompt, then the other problems' own fixes. Without a ready-made fix: the next step for a slow query,
 // or the fix prompt, which lets a coding agent work it out.
 import type { SuggestionState } from '../../../shared/api'
 import { CodeBlock, Prose } from '@/components/common'
@@ -56,6 +56,8 @@ export function Fix({
 
   const fix = primary.detail!.fix!
   const covered = coveredBy(problems, primary)
+  // Problems the main fix doesn't deal with, that have fixes of their own.
+  const others = problems.filter((p) => !covered.includes(p) && p.detail?.fix)
   const issueId = primary.finding!.issueId
   const otherLines = primary.detail!.origins.filter((o) => o.origin !== q.statement.origin)
   return (
@@ -91,9 +93,22 @@ export function Fix({
       <p className="text-sm leading-relaxed">
         <Prose text={fix.text} />
       </p>
-      {fix.code && <CodeBlock code={fix.code} wrap={false} />}
+      {fix.code && <CodeBlock code={fix.code} wrap={false} sql={!fix.orm} />}
       {fix.ddl && <CodeBlock code={`${fix.ddl};`} sql />}
       <FixActions projectId={projectId} issueId={issueId} state={ai} onState={onAi} />
+      {others.map((p) => {
+        const f = p.detail!.fix!
+        return (
+          <div key={p.key} className="grid gap-3 border-t pt-4">
+            <p className="text-sm font-medium">{p.headline}</p>
+            <p className="text-sm leading-relaxed">
+              <Prose text={f.text} />
+            </p>
+            {f.code && <CodeBlock code={f.code} wrap={false} sql={!f.orm} />}
+            {f.ddl && <CodeBlock code={`${f.ddl};`} sql />}
+          </div>
+        )
+      })}
     </ReportCard>
   )
 }

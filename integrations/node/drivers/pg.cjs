@@ -55,6 +55,7 @@ function patchPg(pg, monitor) {
           durationMs: performance.now() - started,
           sql: text,
           params: (params || []).map(paramText),
+          raw: params || [],
           rows: rowCount(res),
           error: errorText(err),
           origin: site,

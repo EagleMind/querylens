@@ -21,7 +21,7 @@ use serde::Deserialize;
 use super::model::SourceSnippet;
 use crate::capture::sql::comments;
 use crate::fingerprint;
-use crate::model::CapturedStatement;
+use crate::model::{CapturedStatement, ValueProfile};
 
 pub const DEFAULT_ENVIRONMENT: &str = "production";
 /// The transaction name for statements run outside any request.
@@ -29,6 +29,8 @@ pub const BACKGROUND: &str = "background";
 /// Statements kept per transaction; the SDK sends at most this many too.
 pub const MAX_QUERIES: usize = 1000;
 const MAX_SQL: usize = 20_000;
+/// Value profiles kept per statement.
+const MAX_PROFILES: usize = 2000;
 const MAX_LABEL: usize = 200;
 /// Lines of code kept around an origin, and characters per line.
 const MAX_SOURCE_LINES: usize = 41;
@@ -89,6 +91,9 @@ pub struct Query {
     pub origin: Option<String>,
     #[serde(default)]
     pub conn: u32,
+    /// Value profiles, one per `?` / `$n` in `sql`, when values were scrubbed.
+    #[serde(default)]
+    pub vp: Option<Vec<Option<ValueProfile>>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -235,6 +240,10 @@ impl Transaction {
                     unit: Some("transaction".into()),
                     origin: label(q.origin.clone()).or_else(|| tags.origin()),
                     route: route.clone(),
+                    vp: q.vp.clone().map(|mut v| {
+                        v.truncate(MAX_PROFILES);
+                        v
+                    }).unwrap_or_default(),
                     sql,
                 }
             })

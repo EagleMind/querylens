@@ -47,12 +47,17 @@ function stringEnd(sql, i, n, quote, backslashes) {
 }
 
 /**
- * `{ sql, values }`: the statement with literals replaced by `?`, and the literals.
+ * `{ sql, values, slots }`: the statement with literals replaced by `?`, the literals, and
+ * what each `?`, `$n` and `?n` left in the statement stands for, in order: `{ v }` a literal
+ * taken out (its text), `{ p }` the bound parameter at that index, `{ q: 1 }` a bare `?` (the
+ * next positional parameter in MySQL and SQLite; PostgreSQL's jsonb operator otherwise). The
+ * server reads value profiles against the same slots.
  * `dialect`: 'postgres' (default) or 'mysql'.
  */
 function scrub(sql, dialect = 'postgres') {
   const mysql = dialect === 'mysql';
   const values = [];
+  const slots = [];
   let out = '';
   const n = Math.min(sql.length, MAX_SQL);
   const prevIdent = () => out.length > 0 && IDENT.test(out[out.length - 1]);
@@ -71,6 +76,7 @@ function scrub(sql, dialect = 'postgres') {
         out += `'? ${amount[2]}'`;
       } else {
         values.push(literal);
+        slots.push({ v: literal });
         out += '?';
       }
       i = j + 1;
@@ -89,6 +95,7 @@ function scrub(sql, dialect = 'postgres') {
       // Numbered placeholders: `$1` (PostgreSQL), `?1` (SQLite).
       let j = i + 1;
       while (j < n && DIGIT.test(sql[j])) j++;
+      slots.push({ p: Number(sql.slice(i + 1, j)) - 1 });
       out += sql.slice(i, j);
       i = j;
     } else if (DIGIT.test(c) && !prevIdent()) {
@@ -99,6 +106,7 @@ function scrub(sql, dialect = 'postgres') {
         out += sql.slice(i, j);
       } else {
         values.push(sql.slice(i, j));
+        slots.push({ v: sql.slice(i, j) });
         out += '?';
       }
       i = j;
@@ -108,17 +116,19 @@ function scrub(sql, dialect = 'postgres') {
       const word = sql.slice(i, j);
       if (BOOLEAN.test(word)) {
         values.push(word);
+        slots.push({ v: word });
         out += '?';
       } else {
         out += word;
       }
       i = j;
     } else {
+      if (c === '?') slots.push({ q: 1 });
       out += c;
       i++;
     }
   }
-  return { sql: out, values };
+  return { sql: out, values, slots };
 }
 
 /** FNV-1a (32 bit) of the values, as 8 hex digits. Not reversible to the values. */

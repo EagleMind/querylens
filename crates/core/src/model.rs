@@ -113,6 +113,43 @@ pub struct CapturedStatement {
     pub origin: Option<String>,
     /// The HTTP route or job it ran for, from comment tags.
     pub route: Option<String>,
+    /// What its values were like, one per `?` / `$n` in `sql` in order (`None`: unknown,
+    /// or an operator), sent by SDKs that scrub values. Empty when not sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<Option<ValueProfile>>>")]
+    pub vp: Vec<Option<ValueProfile>>,
+}
+
+/// What one value was like, never what it was: its type, a length bucket, where a LIKE
+/// wildcard sits, an array's length, a date's age. Short keys: SDKs send one per value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ValueProfile {
+    /// int, num, bool, text, uuid, date, json, bytes, array, null.
+    pub t: String,
+    /// Length, rounded up to 0, 8, 32, 128, 1024, 8192 or 65536 (longer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub len: Option<u32>,
+    /// Where a LIKE wildcard (`%`, `_`) sits: start, end, both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub w: Option<String>,
+    /// An array's length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub n: Option<u32>,
+    /// A date's age: future, hour, day, week, month, quarter, year, older.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub age: Option<String>,
+}
+
+impl ValueProfile {
+    /// A LIKE pattern starting with a wildcard: no B-tree index can find its matches.
+    pub fn leading_wildcard(&self) -> bool {
+        matches!(self.w.as_deref(), Some("start" | "both"))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
@@ -223,6 +260,12 @@ pub enum FindingKind {
     QueryErrors,
     /// One request ran a very large number of statements.
     ChattyRequest,
+    /// COUNT / SUM over a join that can match several rows per row: each is counted once
+    /// per match.
+    RowInflation,
+    /// A condition no ordinary index can serve: a pattern starting with a wildcard, ILIKE,
+    /// a function or a JSON path applied to the column.
+    NonSargable,
 }
 
 impl FindingKind {
@@ -236,6 +279,8 @@ impl FindingKind {
             FindingKind::LargeResult => "large_result",
             FindingKind::QueryErrors => "query_errors",
             FindingKind::ChattyRequest => "chatty_request",
+            FindingKind::RowInflation => "row_inflation",
+            FindingKind::NonSargable => "non_sargable",
         }
     }
     pub fn label(self) -> &'static str {
@@ -248,6 +293,8 @@ impl FindingKind {
             FindingKind::LargeResult => "Large result",
             FindingKind::QueryErrors => "Failing statement",
             FindingKind::ChattyRequest => "Chatty request",
+            FindingKind::RowInflation => "Inflated count",
+            FindingKind::NonSargable => "Condition no index can use",
         }
     }
 }

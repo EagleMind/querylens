@@ -68,6 +68,8 @@ impl<T: Templates> OrmAdvisor for T {
                 DbError::Deadlock => self.deadlock(),
             },
             FindingKind::ChattyRequest => self.chatty_request(),
+            // SQL-level: the rule's own fix (the rewritten statement, the index) stands.
+            FindingKind::RowInflation | FindingKind::NonSargable => return None,
         };
         Some(FixHint { orm: Some(T::ORM), text: advice.text, code: advice.code, ddl: index })
     }

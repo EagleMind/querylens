@@ -72,6 +72,7 @@ function patchMysql2(mysql2, monitor) {
             durationMs: performance.now() - started,
             sql: text,
             params: (params || []).map(paramText),
+            raw: params || [],
             rows,
             error: errorText(err),
             origin: site,

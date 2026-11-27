@@ -189,3 +189,44 @@ test('gzip round trip of what the HTTP transport would send', () => {
   const lines = '{"type":"header"}\n';
   assert.equal(zlib.gunzipSync(zlib.gzipSync(lines)).toString(), lines);
 });
+
+test('value profiles go with scrubbed statements: what the values were like, never what they were', async () => {
+  const backend = fakeBackend();
+  const m = createMonitor({ dsn: DSN, sampleRate: 1, send: backend.send }, {});
+  const t = m.startTransaction('GET /orders');
+  const raw = [3, '%ada lovelace%', [1, 2, 3], new Date(Date.now() - 2 * 86_400_000), null];
+  m.record(t, q("SELECT * FROM orders o WHERE status >= $1 AND (o.tasks->0->>'name') ILIKE $2 AND id = ANY($3) AND at > $4 AND x = $5 AND kind = 'pickup' AND n > 10", { raw, params: raw.map(String), dialect: 'postgres' }));
+  m.record(t, q('SELECT * FROM `t` WHERE a = ? AND b LIKE ? AND c = ?', { raw: ['x', 'abc%'], params: ['x', 'abc%'], dialect: 'mysql' }));
+  m.endTransaction(t);
+  await m.flush();
+  const [pg, my] = backend.bodies[0].find((i) => i.type === 'transaction').queries;
+  assert.deepEqual(pg.vp, [
+    { t: 'int' },
+    { t: 'text', len: 32, w: 'both' },
+    { t: 'array', n: 3 },
+    { t: 'date', age: 'week' },
+    { t: 'null' },
+    { t: 'text', len: 8 },
+    { t: 'int' },
+  ]);
+  // Positional `?`: the next bound value; one more `?` than values gives nothing to profile.
+  assert.deepEqual(my.vp, [{ t: 'text', len: 8 }, { t: 'text', len: 8, w: 'end' }, null]);
+  assert.ok(!JSON.stringify(backend.bodies[0]).includes('ada'), 'the values themselves stay in the app');
+});
+
+test('wildcard searches and counts over joins are sent for the backend to check, even unsampled', async () => {
+  const backend = fakeBackend();
+  const m = createMonitor({ dsn: DSN, sampleRate: 0, send: backend.send }, {});
+  const run = (name, sql, raw) => {
+    const t = m.startTransaction(name);
+    m.record(t, q(sql, { raw, params: raw.map(String), dialect: 'postgres' }));
+    m.endTransaction(t);
+  };
+  run('GET /search', 'SELECT * FROM users WHERE name ILIKE $1', ['%ada%']);
+  run('GET /count', 'SELECT COUNT(*) FROM orders o LEFT JOIN items i ON i.order_id = o.id WHERE o.id > $1', [1]);
+  run('GET /prefix', 'SELECT * FROM users WHERE name LIKE $1', ['ada%']);
+  run('GET /distinct', 'SELECT COUNT(DISTINCT o.id) FROM orders o LEFT JOIN items i ON i.order_id = o.id', []);
+  await m.flush();
+  const sent = backend.bodies[0].filter((i) => i.type === 'transaction').map((i) => i.name);
+  assert.deepEqual(sent, ['GET /search', 'GET /count']);
+});

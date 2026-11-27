@@ -4,6 +4,7 @@
 import type { CapturedStatement } from '../../bindings/CapturedStatement'
 import type { LiveFinding } from '../../bindings/LiveFinding'
 import type { StoredRequest } from '../../bindings/StoredRequest'
+import type { ValueProfile } from '../../bindings/ValueProfile'
 import { STATEMENT_TYPES, type StatementType } from '../../shared/labels.ts'
 import type { QueryRef } from './router'
 
@@ -114,6 +115,71 @@ export function mergeRequests(a: LiveRequest[], b: LiveRequest[]): LiveRequest[]
   const byKey = new Map(a.map((r) => [r.key, r]))
   for (const r of b) byKey.set(r.key, r)
   return [...byKey.values()].sort((x, y) => (x.at === y.at ? y.id - x.id : x.at < y.at ? 1 : -1))
+}
+
+/**
+ * The `?`, `?n` and `$n` of a statement, in order, as written: what its value profiles are
+ * about (one per slot). Strings, quoted identifiers and comments are skipped.
+ */
+export function valueSlots(sql: string): string[] {
+  const out: string[] = []
+  for (let i = 0; i < sql.length; i++) {
+    const c = sql[i]
+    if (c === "'" || c === '"' || c === '`') {
+      const end = sql.indexOf(c, i + 1)
+      i = end < 0 ? sql.length : end
+    } else if (c === '-' && sql[i + 1] === '-') {
+      const end = sql.indexOf('\n', i)
+      i = end < 0 ? sql.length : end
+    } else if (c === '?' || (c === '$' && /\d/.test(sql[i + 1] ?? ''))) {
+      let j = i + 1
+      while (j < sql.length && /\d/.test(sql[j])) j++
+      out.push(sql.slice(i, j))
+      i = j - 1
+    }
+  }
+  return out
+}
+
+const AGES: Record<string, string> = {
+  future: 'in the future',
+  hour: 'within the last hour',
+  day: 'within the last day',
+  week: 'within the last week',
+  month: 'within the last month',
+  quarter: 'within the last 3 months',
+  year: 'within the last year',
+  older: 'over a year ago',
+}
+
+const WILDCARDS: Record<string, string> = { start: 'starts with %', end: 'ends with %', both: '% at both ends' }
+
+/** A value profile in words: "text, up to 32 characters, % at both ends". */
+export function describeProfile(p: ValueProfile): string {
+  const parts: string[] = []
+  switch (p.t) {
+    case 'int':
+      parts.push('whole number')
+      break
+    case 'num':
+      parts.push('number')
+      break
+    case 'null':
+      parts.push('NULL')
+      break
+    case 'array':
+      parts.push(`list of ${p.n ?? '?'} values`)
+      break
+    case 'uuid':
+      parts.push('UUID')
+      break
+    default:
+      parts.push(p.t)
+  }
+  if (p.len !== undefined) parts.push(p.len === 0 ? 'empty' : p.len >= 65536 ? 'over 8,192 characters' : `up to ${p.len.toLocaleString('en-US')} ${p.t === 'bytes' ? 'bytes' : 'characters'}`)
+  if (p.w) parts.push(WILDCARDS[p.w] ?? p.w)
+  if (p.age) parts.push(AGES[p.age] ?? p.age)
+  return parts.join(', ')
 }
 
 /** Without `sendValues`, the SDK sends one opaque value hash instead of the parameters. */

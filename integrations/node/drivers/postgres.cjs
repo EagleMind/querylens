@@ -76,6 +76,7 @@ function patchPostgres(Query, monitor) {
           durationMs: performance.now() - started,
           sql,
           params: (Array.isArray(query.parameters) ? query.parameters : []).map(paramText),
+          raw: Array.isArray(query.parameters) ? query.parameters : [],
           rows: postgresRows(res),
           error: errorText(err),
           origin: call.site,

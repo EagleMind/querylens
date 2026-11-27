@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { isHousekeeping, splitOrigin, summarizeSql } from '../web/lib/queries.ts'
+import { describeProfile, isHousekeeping, splitOrigin, summarizeSql, valueSlots } from '../web/lib/queries.ts'
 
 test('a select list folds to an ellipsis, up to the top-level FROM', () => {
   assert.equal(
@@ -39,4 +39,12 @@ test('an origin splits into its directory and its file with the line', () => {
   assert.deepEqual(splitOrigin('src/routes/orders.js:16'), { dir: 'src/routes/', file: 'orders.js:16' })
   assert.deepEqual(splitOrigin('server.js:30'), { dir: '', file: 'server.js:30' })
   assert.deepEqual(splitOrigin('src\\db\\pool.ts:8'), { dir: 'src\\db\\', file: 'pool.ts:8' })
+})
+
+test('value slots are read as SDKs number them, and profiles are said in words', () => {
+  const sql = "SELECT '?' FROM t WHERE a = $1 AND \"b?\" = ? -- c = ?\n AND d = ?2 AND e > INTERVAL '? months'"
+  assert.deepEqual(valueSlots(sql), ['$1', '?', '?2'])
+  assert.equal(describeProfile({ t: 'text', len: 32, w: 'both' }), 'text, up to 32 characters, % at both ends')
+  assert.equal(describeProfile({ t: 'array', n: 1200 }), 'list of 1200 values')
+  assert.equal(describeProfile({ t: 'date', age: 'week' }), 'date, within the last week')
 })

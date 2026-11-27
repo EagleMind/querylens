@@ -13,7 +13,7 @@ import type { SuggestionSeverity } from '../../../bindings/SuggestionSeverity'
 import type { RegressionReport, SuggestionState } from '../../../shared/api'
 import { fmtExact, fmtMs } from '../../../shared/format.ts'
 import { FINDING_KINDS, ORMS } from '../../../shared/labels.ts'
-import { type LiveQuery, STATEMENT_ACTION, mongoCommand, noOriginReason, valuesSent } from '../queries.ts'
+import { type LiveQuery, STATEMENT_ACTION, describeProfile, mongoCommand, noOriginReason, valueSlots, valuesSent } from '../queries.ts'
 import { type EventLog, type Missing, type Problem, type Verdict, coveredBy, primaryFix, slowNextStep, whyFlagged } from '../report.ts'
 import { escapeHtml } from './formats.ts'
 
@@ -161,7 +161,7 @@ function fixSection(i: ReportInput): Section | null {
   const fix = primary.detail!.fix!
   const covered = coveredBy(i.problems, primary)
   const blocks: Block[] = [{ type: 'text', text: fix.text }]
-  if (fix.code) blocks.push({ type: 'code', code: fix.code, lang: 'js', title: fix.orm ? `With ${ORMS[fix.orm]}` : 'The change' })
+  if (fix.code) blocks.push({ type: 'code', code: fix.code, lang: fix.orm ? 'js' : 'sql', title: fix.orm ? `With ${ORMS[fix.orm]}` : 'The change' })
   if (fix.ddl) blocks.push({ type: 'code', code: `${fix.ddl};`, lang: 'sql', title: 'Schema change' })
   blocks.push({
     type: 'pairs',
@@ -177,6 +177,13 @@ function fixSection(i: ReportInput): Section | null {
     blocks.push({ type: 'code', code: suggestion.after, lang: 'js', title: 'As it should be' })
     if (suggestion.notes.length) blocks.push({ type: 'list', items: suggestion.notes })
     blocks.push({ type: 'pairs', items: [['Written by', `${suggestion.model}, ${suggestion.createdAt}`]] })
+  }
+  // The other problems' own fixes.
+  for (const p of i.problems.filter((x) => !covered.includes(x) && x.detail?.fix)) {
+    const f = p.detail!.fix!
+    blocks.push({ type: 'text', text: `${p.headline}: ${f.text}` })
+    if (f.code) blocks.push({ type: 'code', code: f.code, lang: f.orm ? 'js' : 'sql' })
+    if (f.ddl) blocks.push({ type: 'code', code: `${f.ddl};`, lang: 'sql', title: 'Schema change' })
   }
   return { heading: `How to fix it${fix.orm ? `, with ${ORMS[fix.orm]}` : ''}`, blocks }
 }
@@ -214,6 +221,9 @@ function querySection(i: ReportInput): Section {
   if (sent && s.params.length) {
     blocks.push({ type: 'table', columns: ['Value', 'As sent'], rows: s.params.map((p, n) => [mongo ? String(n + 1) : `$${n + 1}`, p === null ? 'NULL' : p]) })
   }
+  const slots = valueSlots(s.sql)
+  const profiled = (s.vp ?? []).flatMap((p, n) => (p ? [[slots[n] ?? `#${n + 1}`, describeProfile(p)]] : []))
+  if (!sent && profiled.length) blocks.push({ type: 'table', columns: ['Value', 'What it was like'], rows: profiled })
   blocks.push({
     type: 'pairs',
     items: [

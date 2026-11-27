@@ -10,6 +10,11 @@
   `data #>> '{a,b}'`, MySQL `'$.kind'` paths) and interval units (`INTERVAL '2 months'` is
   sent as `INTERVAL '? months'`). Queries using these now group by the key or unit they use,
   so they get new fingerprints: their earlier issues stay as they were.
+- **Value profiles**: with values scrubbed, each value still says what it was like, never what it
+  was: its type, a length range, where a LIKE wildcard sits, a list's length, a date's age. The
+  backend uses them to tell `LIKE '%term%'` (no index can serve it) from `LIKE 'term%'`.
+- Requests with a wildcard search, or a COUNT / SUM over a JOIN, are sent for the backend to
+  check (inflated counts, conditions no index can use), sampled or not.
 - A problem is sent again at most once per project-set window (`resendMs`, 10 minutes by
   default), instead of every 30 seconds.
 

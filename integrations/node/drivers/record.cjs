@@ -27,6 +27,7 @@ function startStatement(monitor, { sql, params, dialect, conn = 0, site, ctx }) 
         durationMs: Number.isFinite(durationMs) ? durationMs : performance.now() - started,
         sql,
         params: (params || []).map(paramText),
+        raw: params || [],
         rows: Number.isFinite(rows) ? rows : 0,
         error: errorText(err),
         origin,
@@ -58,6 +59,7 @@ function startBatch(monitor, statements, { dialect, conn = 0, site, ctx }) {
           durationMs: share,
           sql: s.sql,
           params: (s.params || []).map(paramText),
+          raw: s.params || [],
           rows: Array.isArray(rows) && Number.isFinite(rows[i]) ? rows[i] : 0,
           // A failed batch: the error is the last statement's, the one that couldn't run.
           error: err && i === statements.length - 1 ? errorText(err) : null,

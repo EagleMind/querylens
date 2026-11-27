@@ -11,6 +11,8 @@ export const FINDING_KINDS: Record<FindingKind, string> = {
   large_result: 'Large result',
   query_errors: 'Failing statement',
   chatty_request: 'Chatty request',
+  row_inflation: 'Inflated count',
+  non_sargable: 'Condition no index can use',
 }
 
 export const ORMS: Record<Orm, string> = {

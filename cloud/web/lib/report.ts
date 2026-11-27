@@ -62,6 +62,10 @@ export function headline(kind: FindingKind, q: LiveQuery, siblings: LiveQuery[],
       return `Part of a request that runs ${plural(siblings.length, 'statement')}`
     case 'plan_issue':
       return 'Uses an inefficient query plan'
+    case 'row_inflation':
+      return 'Counts joined rows: each row can be counted several times'
+    case 'non_sargable':
+      return 'Filters on something no index can find, so it reads every row'
   }
 }
 
@@ -85,6 +89,10 @@ export function whyFlagged(kind: FindingKind, s: ProjectSettings | undefined): s
       return setting(`${s?.chatty ?? 50} or more statements in one request`)
     case 'plan_issue':
       return 'The database’s plan for it scans more than it needs'
+    case 'row_inflation':
+      return 'COUNT or SUM over a join that can match several rows per row (it joins on the other table’s foreign key)'
+    case 'non_sargable':
+      return 'A pattern starting with a wildcard (always), or ILIKE, a function or a JSON path on the column in a statement over your slow limit'
   }
 }
 

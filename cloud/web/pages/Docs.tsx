@@ -105,8 +105,9 @@ export function DocsPage({ projects }: { projects: Project[] }) {
         <Section id="values" title="Parameter values">
           <p>
             In production the SDK removes values from every query before it leaves your app: literals become <Code>?</Code>, bound
-            parameters are dropped, and only a hash is kept to tell runs apart (an N+1 has different values each time). To see the values,
-            in development for example:
+            parameters are dropped, and only a hash is kept to tell runs apart (an N+1 has different values each time). What each value was
+            like is kept too, never the value: its type, a length range, whether a LIKE pattern starts with <Code>%</Code>, a list’s
+            length, a date’s age. To see the values, in development for example:
           </p>
           <CodeBlock code="QUERYLENS_SEND_VALUES=1" />
           <p className="text-muted-foreground">Values can be personal data: keep this off in production.</p>

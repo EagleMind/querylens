@@ -7,7 +7,7 @@ use crate::capture::mongo;
 use crate::model::StatementKind;
 
 #[derive(Debug, Clone, PartialEq)]
-enum Tok {
+pub(crate) enum Tok {
     /// Identifier or keyword; `quoted` for `"double-quoted"` identifiers.
     Word { text: String, quoted: bool },
     /// String or numeric literal, `$n` or `?` parameter.
@@ -18,10 +18,10 @@ enum Tok {
 }
 
 impl Tok {
-    fn is_kw(&self, kw: &str) -> bool {
+    pub(crate) fn is_kw(&self, kw: &str) -> bool {
         matches!(self, Tok::Word { text, quoted: false } if text.eq_ignore_ascii_case(kw))
     }
-    fn ident(&self) -> Option<&str> {
+    pub(crate) fn ident(&self) -> Option<&str> {
         match self {
             Tok::Word { text, quoted: true } => Some(text),
             Tok::Word { text, quoted: false } if !is_keyword(text) => Some(text),
@@ -43,11 +43,26 @@ fn is_keyword(w: &str) -> bool {
 }
 
 fn tokenize(sql: &str) -> Vec<Tok> {
+    lex(sql).into_iter().map(|l| l.tok).collect()
+}
+
+/// A token and where it is in the statement: `chars[start..end]` of `sql.chars()`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Lexed {
+    pub tok: Tok,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// The statement's tokens with their positions, for reading expressions back as written.
+pub(crate) fn lex(sql: &str) -> Vec<Lexed> {
     let chars: Vec<char> = sql.chars().collect();
     let mut toks = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
+        let start = i;
         match c {
             _ if c.is_whitespace() => i += 1,
             '-' if chars.get(i + 1) == Some(&'-') => {
@@ -95,7 +110,11 @@ fn tokenize(sql: &str) -> Vec<Tok> {
                 toks.push(Tok::Value);
             }
             '?' => {
+                // `?`, or SQLite's numbered `?1`.
                 i += 1;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
                 toks.push(Tok::Value);
             }
             _ if c.is_ascii_digit() => {
@@ -135,8 +154,11 @@ fn tokenize(sql: &str) -> Vec<Tok> {
                 i += 1;
             }
         }
+        while spans.len() < toks.len() {
+            spans.push((start, i));
+        }
     }
-    toks
+    toks.into_iter().zip(spans).map(|(tok, (start, end))| Lexed { tok, start, end }).collect()
 }
 
 pub fn kind(sql: &str) -> StatementKind {
@@ -180,7 +202,7 @@ pub struct TableRef {
 }
 
 impl TableRef {
-    fn answers_to(&self, qualifier: &str) -> bool {
+    pub(crate) fn answers_to(&self, qualifier: &str) -> bool {
         self.alias.as_deref() == Some(qualifier) || self.name == qualifier
     }
 }
@@ -219,7 +241,7 @@ pub fn tables(sql: &str) -> Vec<TableRef> {
 }
 
 /// `[schema.]name [[AS] alias]` starting at `i`. After INTO, `(` opens the column list.
-fn table_ref(toks: &[Tok], mut i: usize, into: bool) -> Option<(TableRef, usize)> {
+pub(crate) fn table_ref(toks: &[Tok], mut i: usize, into: bool) -> Option<(TableRef, usize)> {
     let mut name = toks.get(i)?.ident()?.to_string();
     i += 1;
     while matches!(toks.get(i), Some(Tok::Punct('.'))) {
@@ -307,7 +329,7 @@ pub fn filters(sql: &str) -> Vec<Filter> {
 
 /// `[[schema.]qualifier.]column` starting at `i`, if the token there is an identifier.
 /// Prisma qualifies columns with the schema too: `"public"."User"."id"`.
-fn column_ref(toks: &[Tok], i: usize) -> Option<(Option<String>, String, usize)> {
+pub(crate) fn column_ref(toks: &[Tok], i: usize) -> Option<(Option<String>, String, usize)> {
     // An identifier right after `.` is the rest of a qualified name.
     if i > 0 && matches!(toks.get(i - 1), Some(Tok::Punct('.'))) {
         return None;

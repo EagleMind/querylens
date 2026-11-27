@@ -40,6 +40,8 @@ impl OrmAdvisor for Generic {
                 "Add the index below with a migration; the planner uses it for this query.".into()
             }
             FindingKind::QueryErrors | FindingKind::ChattyRequest => return None,
+            // SQL-level: the rule's own fix stands.
+            FindingKind::RowInflation | FindingKind::NonSargable => return None,
         };
         Some(FixHint { orm: self.0, text, code: None, ddl: index })
     }

@@ -2,6 +2,7 @@
 //! findings out. Plan-based findings and ORM-specific fixes are added later by
 //! the capture report.
 
+mod conditions;
 mod loops;
 mod rules;
 mod stats;
@@ -67,6 +68,8 @@ pub fn detect(statements: &[CapturedStatement], t: &Thresholds) -> Detection {
         findings.extend(rules::slow(stat, t));
         findings.extend(rules::large_result(stat, t));
         findings.extend(rules::errors(stat, statements));
+        findings.extend(conditions::row_inflation(stat));
+        findings.extend(conditions::non_sargable(stat, statements, t));
     }
     findings.extend(rules::chatty(statements, &by_fp, t));
     sort(&mut findings);
@@ -92,6 +95,8 @@ pub fn sort(findings: &mut [CaptureFinding]) {
         FindingKind::ChattyRequest => 5,
         FindingKind::SlowQuery => 6,
         FindingKind::QueryErrors => 7,
+        FindingKind::RowInflation => 8,
+        FindingKind::NonSargable => 9,
     };
     // Whole milliseconds: the same time summed in a different order must tie.
     let impact = |f: &CaptureFinding| f.impact_ms.round() as i64;
@@ -194,6 +199,7 @@ pub(crate) mod tests {
             unit: None,
             origin: Some("src/orders.js:12".into()),
             route: None,
+            vp: Vec::new(),
         }
     }
 

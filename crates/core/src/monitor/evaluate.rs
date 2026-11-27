@@ -45,10 +45,13 @@ pub fn evaluate(statements: &[CapturedStatement], known_orm: Option<Orm>, t: &Th
             let stat = *stats.get(finding.fingerprint.as_str())?;
             let parent = finding.parent_fingerprint.as_deref().and_then(|p| stats.get(p).copied());
             let ctx = HintContext { stat, parent, plan: None };
+            // An ORM's own fix, when it has one; otherwise the rule's (SQL-level) fix, if any.
+            let rule_fix = finding.fix.take();
             finding.fix = match orm::mongo_api(&stat.sample_sql) {
                 Some(api) => orm::advisor(Some(api)).fix(&finding, &ctx),
                 None => sql_advisor.fix(&finding, &ctx),
-            };
+            }
+            .or(rule_fix);
             Some(Found { sample_sql: stat.sample_sql.clone(), parent_sql: parent.map(|p| p.sample_sql.clone()), finding })
         })
         .collect();

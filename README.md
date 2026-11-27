@@ -45,6 +45,8 @@ your app + querylens-node ──── values removed, gzipped ────▶ y
 | **Slow statements** | Over 100 ms (adjustable) | An index, with the migration to add it |
 | **Failing statements** | Errors, including ones the ORM swallowed | The error, its statement and its caller |
 | **Chatty requests** | One request running 50+ statements (adjustable) | Batching, eager loading |
+| **Inflated counts** | COUNT / SUM over a join that can match several rows per row | The query without the joins it doesn't use, or `COUNT(DISTINCT …)` |
+| **Conditions no index can use** | `LIKE '%term%'`, ILIKE, a function or a JSON path on the column | The index for that exact expression (pg_trgm for patterns) |
 
 Problems are grouped into issues across requests, environments and releases, each with the
 line of your code responsible. An issue you've fixed that comes back is flagged as

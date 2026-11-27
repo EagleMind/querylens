@@ -14,7 +14,7 @@ const requestContext = new AsyncLocalStorage();
 const cwd = process.cwd();
 const DRIVERS = path.join(__dirname, 'drivers') + path.sep;
 const SDK_FILES = new Set(
-  ['index.cjs', 'context.cjs', 'monitor.cjs', 'scrub.cjs', 'source.cjs', 'prisma.cjs', 'register.cjs'].map((f) => path.join(__dirname, f)),
+  ['index.cjs', 'context.cjs', 'monitor.cjs', 'scrub.cjs', 'profile.cjs', 'source.cjs', 'prisma.cjs', 'register.cjs'].map((f) => path.join(__dirname, f)),
 );
 
 const isSdkFile = (file) => SDK_FILES.has(file) || file.startsWith(DRIVERS);

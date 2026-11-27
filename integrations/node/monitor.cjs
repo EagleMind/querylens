@@ -23,6 +23,7 @@ const zlib = require('zlib');
 const { performance } = require('perf_hooks');
 
 const { scrub, scrubError, valueHash } = require('./scrub.cjs');
+const { slotProfiles } = require('./profile.cjs');
 const { createSourceReader } = require('./source.cjs');
 
 const SDK = 'querylens-node/0.3.0';
@@ -157,6 +158,8 @@ function createMonitor(options, env = process.env) {
 
   const sampleRate = () => (fixedSampleRate === null ? config.liveSampleRate : fixedSampleRate);
 
+  const aggregateCache = new Map();
+
   function scrubbed(sql, dialect) {
     const key = dialect === 'mysql' ? `mysql:${sql}` : sql;
     let hit = scrubCache.get(key);
@@ -266,6 +269,14 @@ function createMonitor(options, env = process.env) {
   function record(txn, q) {
     try {
       const shape = sendValues ? null : q.dialect === 'mongo' ? { sql: q.sql, values: [] } : scrubbed(q.sql, q.dialect);
+      // What the values were like, from the values themselves (types, not their text); then
+      // the values go: only their text (sendValues) or hash is kept.
+      if (shape && shape.slots && shape.slots.length) q.vp = slotProfiles(shape.slots, q.raw || q.params || [], q.dialect);
+      // A LIKE pattern starting with a wildcard: no index serves it, however fast it was here.
+      q.wildcard = q.vp
+        ? q.vp.some((p) => p && (p.w === 'start' || p.w === 'both'))
+        : (q.raw || []).some((v) => typeof v === 'string' && /^[%_]/.test(v));
+      q.raw = undefined;
       count(q, shape ? shape.sql : q.sql);
       const t = txn || backgroundTxn();
       if (t.queries.length >= MAX_QUERIES) {
@@ -292,6 +303,17 @@ function createMonitor(options, env = process.env) {
   }
 
   /** Why a transaction is worth sending, or [] when it looks fine. */
+  /** COUNT / SUM (not DISTINCT, no GROUP BY) over a JOIN: may count joined rows. Per shape. */
+  function joinedAggregate(sql) {
+    let hit = aggregateCache.get(sql);
+    if (hit === undefined) {
+      hit = /\b(?:count|sum)\s*\(\s*(?!distinct\b)/i.test(sql) && /\bjoin\b/i.test(sql) && !/\bgroup\s+by\b/i.test(sql);
+      if (aggregateCache.size >= SCRUB_CACHE) aggregateCache.delete(aggregateCache.keys().next().value);
+      aggregateCache.set(sql, hit);
+    }
+    return hit;
+  }
+
   function problems(t) {
     const out = new Set();
     const counts = new Map();
@@ -305,6 +327,9 @@ function createMonitor(options, env = process.env) {
       if (q.durationMs >= config.slowMs) out.add('slow');
       if (q.error) out.add('error');
       if (q.rows >= config.largeRows) out.add('large');
+      // Checked by the backend, which needs to see them: a wildcard search, a count over a join.
+      if (q.wildcard) out.add('pattern');
+      if (q.dialect !== 'mongo' && joinedAggregate(key)) out.add('join');
     }
     if (t.queries.length >= config.chatty) out.add('chatty');
     return [...out].sort();
@@ -357,7 +382,7 @@ function createMonitor(options, env = process.env) {
         error: q.error,
       };
     }
-    return { ...base, sql: q.shape.sql, vh: valueHash(q.shape.values, q.params), error: scrubError(q.error) };
+    return { ...base, sql: q.shape.sql, vh: valueHash(q.shape.values, q.params), ...(q.vp ? { vp: q.vp } : {}), error: scrubError(q.error) };
   }
 
   const flushTimer = setInterval(() => void flush(), FLUSH_MS);
