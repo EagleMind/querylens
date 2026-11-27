@@ -29,6 +29,8 @@ export function ExportMenu({
   count,
   name,
   extras = [],
+  lead,
+  tableLabel,
   iconOnly,
 }: {
   table: () => ExportTable
@@ -37,8 +39,18 @@ export function ExportMenu({
   /** What it is and where from, for the file name: `['Demo shop', 'live queries']`. */
   name: string[]
   extras?: ExtraExport[]
+  /** Files listed first, under their own label: a query's whole report. */
+  lead?: { label: string; items: ExtraExport[] }
+  /** What the rows are, before their count: `Its request`. */
+  tableLabel?: string
   iconOnly?: boolean
 }) {
+  const item = (x: ExtraExport) => (
+    <DropdownMenuItem key={x.label} onSelect={() => download(fileName(name, x.extension), x.mime, x.write())}>
+      {x.label}
+      <span className="ml-auto font-mono text-xs text-muted-foreground">.{x.extension}</span>
+    </DropdownMenuItem>
+  )
   const trigger = iconOnly ? (
     <Button variant="ghost" size="icon" className="-my-1 size-7 shrink-0" aria-label="Export">
       <DownloadIcon />
@@ -60,8 +72,16 @@ export function ExportMenu({
       ) : (
         <DropdownMenuTrigger asChild>{trigger}</DropdownMenuTrigger>
       )}
-      <DropdownMenuContent align="end" className="min-w-44">
+      <DropdownMenuContent align="end" className="min-w-52">
+        {lead && (
+          <>
+            <DropdownMenuLabel>{lead.label}</DropdownMenuLabel>
+            {lead.items.map(item)}
+            <DropdownMenuSeparator />
+          </>
+        )}
         <DropdownMenuLabel className="tabular">
+          {tableLabel && `${tableLabel}: `}
           {fmtCount(count)} {count === 1 ? 'row' : 'rows'}
         </DropdownMenuLabel>
         {FORMATS.map((f) => (
@@ -71,12 +91,7 @@ export function ExportMenu({
           </DropdownMenuItem>
         ))}
         {extras.length > 0 && <DropdownMenuSeparator />}
-        {extras.map((x) => (
-          <DropdownMenuItem key={x.label} onSelect={() => download(fileName(name, x.extension), x.mime, x.write())}>
-            {x.label}
-            <span className="ml-auto font-mono text-xs text-muted-foreground">.{x.extension}</span>
-          </DropdownMenuItem>
-        ))}
+        {extras.map(item)}
       </DropdownMenuContent>
     </DropdownMenu>
   )

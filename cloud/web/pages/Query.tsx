@@ -28,6 +28,7 @@ import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ApiError, api } from '@/lib/api'
+import { type ReportInput, reportDoc, reportHtml, reportJson, reportMarkdown } from '@/lib/export/report'
 import { requestSql, requestTable } from '@/lib/export/tables'
 import type { Muted } from '@/lib/muted'
 import { type LiveQuery, type LiveRequest, queriesOf, withProject } from '@/lib/queries'
@@ -45,8 +46,22 @@ function BackLink() {
   )
 }
 
-/** The request a query ran in: its statements as a table, the whole request as JSON, or as SQL. */
-function RequestExport({ project, request, iconOnly }: { project: Project | undefined; request: LiveRequest; iconOnly?: boolean }) {
+/**
+ * The query's whole report (Markdown, a standalone HTML page, or JSON), and the request it ran
+ * in: its statements as a table, the whole request as JSON, or as SQL.
+ */
+function RequestExport({
+  project,
+  request,
+  report,
+  iconOnly,
+}: {
+  project: Project | undefined
+  request: LiveRequest
+  /** What the report shows, gathered when an export is chosen; none until the query is found. */
+  report?: () => ReportInput
+  iconOnly?: boolean
+}) {
   if (!project) return null
   const name = [project.name, request.name, `request ${request.id}`]
   return (
@@ -54,6 +69,17 @@ function RequestExport({ project, request, iconOnly }: { project: Project | unde
       iconOnly={iconOnly}
       count={request.statements.length}
       name={name}
+      tableLabel={report ? 'Its request' : undefined}
+      lead={
+        report && {
+          label: 'This report',
+          items: [
+            { label: 'Report (Markdown)', extension: 'report.md', mime: 'text/markdown', write: () => reportMarkdown(reportDoc(report())) },
+            { label: 'Report (HTML page)', extension: 'report.html', mime: 'text/html', write: () => reportHtml(reportDoc(report())) },
+            { label: 'Report (JSON)', extension: 'report.json', mime: 'application/json', write: () => reportJson(report()) },
+          ],
+        }
+      }
       table={() => requestTable(project, request)}
       extras={[
         {
@@ -131,11 +157,29 @@ function useReportModel(q: LiveQuery, project: Project | undefined) {
 
   const tables = shape.data?.tables
   const missing = missingParts(q, source.loading ? undefined : (source.data ?? null), ai)
+  const v = verdict(q, problems)
+  const exportInput = (p: Project): ReportInput => ({
+    q,
+    project: p,
+    verdict: v,
+    problems,
+    details: [...details.values()],
+    source: source.loading ? undefined : (source.data ?? null),
+    shape: shape.loading ? undefined : (shape.data ?? null),
+    regressions: regressions.data?.[0],
+    ai,
+    log,
+    missing,
+    url: window.location.origin + href({ page: 'query', ...q.ref }),
+  })
 
   return {
     problems,
     settings,
-    verdict: <Verdict q={q} verdict={verdict(q, problems)} problems={problems} project={project} total={siblings.length} tables={tables} missing={missing} />,
+    exportMenu: (iconOnly: boolean) => (
+      <RequestExport iconOnly={iconOnly} project={project} request={q.request} report={project ? () => exportInput(project) : undefined} />
+    ),
+    verdict: <Verdict q={q} verdict={v} problems={problems} project={project} total={siblings.length} tables={tables} missing={missing} />,
     issuesError: <ErrorNote error={issues.error} />,
     fix: <Fix problems={problems} q={q} ai={ai} onAi={setWrittenAi} />,
     code: <CodeCard q={q} source={source.data} details={[...details.values()]} />,
@@ -149,6 +193,10 @@ function Report({ q, project, muted }: { q: LiveQuery; project: Project | undefi
   const m = useReportModel(q, project)
   return (
     <div className="@container grid gap-4">
+      <div className="flex items-center justify-between gap-2">
+        <BackLink />
+        {m.exportMenu(false)}
+      </div>
       {m.verdict}
       {m.issuesError}
       <Problems problems={m.problems} q={q} settings={m.settings} muted={muted} />
@@ -170,6 +218,33 @@ function loadTab(): Tab {
   } catch {
     return 'problems'
   }
+}
+
+/** The side panel's bar: the request and line it's about, its export, and closing it. */
+function PanelHeader({ q, exportMenu }: { q: LiveQuery | undefined; exportMenu: ReactNode }) {
+  return (
+    // The selected row's wash and brand bar, carried over: this is that row, opened.
+    <div className="sticky top-0 z-10 flex items-center justify-between gap-2 border-b bg-card px-5 py-2.5 shadow-[inset_2px_0_0_var(--primary)] [background-image:linear-gradient(color-mix(in_oklab,var(--primary)_7%,transparent),color-mix(in_oklab,var(--primary)_7%,transparent))]">
+      <p className="min-w-0 truncate font-mono text-xs text-muted-foreground">
+        {q ? (
+          <>
+            <span className="text-foreground">{q.request.name}</span>
+            {q.statement.origin && <span>, {q.statement.origin}</span>}
+          </>
+        ) : (
+          'Query report'
+        )}
+      </p>
+      <span className="flex shrink-0 items-center gap-1">
+        {exportMenu}
+        <Button variant="ghost" size="icon" className="-my-1 size-7 shrink-0" aria-label="Close the report" asChild>
+          <a href={href({ page: 'live' })} onClick={onLinkClick}>
+            <XIcon />
+          </a>
+        </Button>
+      </span>
+    </div>
+  )
 }
 
 /** The same report in the Live page's side panel: the verdict, then the other cards as tabs. */
@@ -199,35 +274,40 @@ function PanelReport({ q, project, muted }: { q: LiveQuery; project: Project | u
     }
   }
   return (
-    <ReportChrome value="plain">
-      <div className="@container grid gap-5">
-        {m.verdict}
-        {m.issuesError}
-        <Tabs value={tab} onValueChange={choose}>
-          <TabsList>
-            {tabs.map(([t, label]) => (
-              <TabsTrigger key={t} value={t}>
-                {label}
-              </TabsTrigger>
-            ))}
-          </TabsList>
-          {hasProblems && (
-            <>
-              <TabsContent value="problems">
-                <Problems problems={m.problems} q={q} settings={m.settings} muted={muted} />
+    <>
+      <PanelHeader q={q} exportMenu={m.exportMenu(true)} />
+      <div className="px-5">
+        <ReportChrome value="plain">
+          <div className="@container grid gap-5">
+            {m.verdict}
+            {m.issuesError}
+            <Tabs value={tab} onValueChange={choose}>
+              <TabsList>
+                {tabs.map(([t, label]) => (
+                  <TabsTrigger key={t} value={t}>
+                    {label}
+                  </TabsTrigger>
+                ))}
+              </TabsList>
+              {hasProblems && (
+                <>
+                  <TabsContent value="problems">
+                    <Problems problems={m.problems} q={q} settings={m.settings} muted={muted} />
+                  </TabsContent>
+                  <TabsContent value="fix">{m.fix}</TabsContent>
+                </>
+              )}
+              <TabsContent value="code" className="grid gap-4">
+                {m.code}
+                {m.query}
               </TabsContent>
-              <TabsContent value="fix">{m.fix}</TabsContent>
-            </>
-          )}
-          <TabsContent value="code" className="grid gap-4">
-            {m.code}
-            {m.query}
-          </TabsContent>
-          <TabsContent value="request">{m.request}</TabsContent>
-          <TabsContent value="history">{m.history}</TabsContent>
-        </Tabs>
+              <TabsContent value="request">{m.request}</TabsContent>
+              <TabsContent value="history">{m.history}</TabsContent>
+            </Tabs>
+          </div>
+        </ReportChrome>
       </div>
-    </ReportChrome>
+    </>
   )
 }
 
@@ -235,6 +315,14 @@ function PanelReport({ q, project, muted }: { q: LiveQuery; project: Project | u
 export function QueryPanel({ at, projects, requests, muted }: { at: QueryRef; projects: Project[]; requests: LiveRequest[]; muted: Muted }) {
   const { request, error } = useRequest(at, requests)
   const q = request ? queriesOf(request).find((x) => x.ref.seq === at.seq) : undefined
+  if (q) {
+    return (
+      <aside aria-label="Query report" className="grid grid-cols-1 content-start gap-4 pb-5">
+        {/* The report draws its own bar: its export needs what the report has loaded. */}
+        <PanelReport key={q.id} q={q} project={projects.find((p) => p.id === q.request.projectId)} muted={muted} />
+      </aside>
+    )
+  }
   let body
   if (error) {
     body =
@@ -251,34 +339,12 @@ export function QueryPanel({ at, projects, requests, muted }: { at: QueryRef; pr
         <Skeleton className="h-40" />
       </div>
     )
-  } else if (!q) body = <p className="py-10 text-center text-sm text-muted-foreground">This request has no statement #{at.seq}.</p>
-  else body = <PanelReport key={q.id} q={q} project={projects.find((p) => p.id === q.request.projectId)} muted={muted} />
-  body = <div className="px-5">{body}</div>
+  } else body = <p className="py-10 text-center text-sm text-muted-foreground">This request has no statement #{at.seq}.</p>
 
   return (
     <aside aria-label="Query report" className="grid grid-cols-1 content-start gap-4 pb-5">
-      {/* The selected row's wash and brand bar, carried over: this is that row, opened. */}
-      <div className="sticky top-0 z-10 flex items-center justify-between gap-2 border-b bg-card px-5 py-2.5 shadow-[inset_2px_0_0_var(--primary)] [background-image:linear-gradient(color-mix(in_oklab,var(--primary)_7%,transparent),color-mix(in_oklab,var(--primary)_7%,transparent))]">
-        <p className="min-w-0 truncate font-mono text-xs text-muted-foreground">
-          {q ? (
-            <>
-              <span className="text-foreground">{q.request.name}</span>
-              {q.statement.origin && <span>, {q.statement.origin}</span>}
-            </>
-          ) : (
-            'Query report'
-          )}
-        </p>
-        <span className="flex shrink-0 items-center gap-1">
-          {request && <RequestExport iconOnly project={projects.find((p) => p.id === request.projectId)} request={request} />}
-          <Button variant="ghost" size="icon" className="-my-1 size-7 shrink-0" aria-label="Close the report" asChild>
-            <a href={href({ page: 'live' })} onClick={onLinkClick}>
-              <XIcon />
-            </a>
-          </Button>
-        </span>
-      </div>
-      {body}
+      <PanelHeader q={undefined} exportMenu={request && <RequestExport iconOnly project={projects.find((p) => p.id === request.projectId)} request={request} />} />
+      <div className="px-5">{body}</div>
     </aside>
   )
 }
@@ -315,10 +381,6 @@ export function QueryPage({ at, projects, requests, muted }: { at: QueryRef; pro
 
   return (
     <div className="mx-auto grid w-full max-w-[60rem] gap-4">
-      <div className="flex items-center justify-between gap-2">
-        <BackLink />
-        <RequestExport project={projects.find((p) => p.id === request.projectId)} request={request} />
-      </div>
       <Report key={q.id} q={q} project={projects.find((p) => p.id === q.request.projectId)} muted={muted} />
     </div>
   )
