@@ -1,5 +1,5 @@
 // The project page: its name, the services connected to it (each with its own DSN), the env
-// file to give a service, and the limits that decide what gets flagged. Opened from the
+// file to give a service, the limits that decide what gets flagged, and email alerts. Opened from the
 // sidebar ("Manage services", under the services).
 import { DownloadIcon, PencilIcon, PlugIcon, PlusIcon, RefreshCwIcon, TriangleAlertIcon, UnplugIcon } from 'lucide-react'
 import { type FormEvent, useState } from 'react'
@@ -8,6 +8,7 @@ import type { Backend } from '../../bindings/Backend'
 import type { Project } from '../../bindings/Project'
 import type { ProjectSettings } from '../../bindings/ProjectSettings'
 import { CodeBlock, ErrorNote } from '@/components/common'
+import { EmailAlertsSection } from '@/components/EmailAlerts'
 import { EditableValue, EditorActions, NameEditor, useChange } from '@/components/editing'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -441,6 +442,13 @@ export function ProjectPage({ project, onProject }: { project: Project; onProjec
           What gets flagged
         </h2>
         <Thresholds key={project.id} project={project} onSaved={onProject} />
+      </section>
+
+      <section aria-labelledby="alerts" className="grid grid-cols-1 gap-3">
+        <h2 id="alerts" className="text-base font-semibold">
+          Email alerts
+        </h2>
+        <EmailAlertsSection key={project.id} projectId={project.id} />
       </section>
     </div>
   )

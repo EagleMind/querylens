@@ -7,6 +7,7 @@ import type { ProjectSettings } from '../../bindings/ProjectSettings'
 import type { QueryShape } from '../../bindings/QueryShape'
 import type { SourceSnippet } from '../../bindings/SourceSnippet'
 import type { StoredRequest } from '../../bindings/StoredRequest'
+import type { EmailAlerts, EmailAlertsUpdate, TestEmailReply } from '../../shared/alerts'
 import type { DraftFilterReply, DraftFilterRequest, FixPrompt, RegressionReport, SuggestionState } from '../../shared/api'
 
 const TOKEN_KEY = 'querylens.token'
@@ -78,6 +79,11 @@ export const api = {
   renameProject: (id: string, name: string) => call<Project>('PATCH', `projects/${id}`, { name }),
   /** The limits that decide what gets flagged; the backend clamps each to its range. */
   updateSettings: (id: string, settings: Partial<ProjectSettings>) => call<ProjectSettings>('PUT', `projects/${id}/settings`, settings),
+  /** Email alerts through the project's SMTP server; the password is never sent back. */
+  emailAlerts: (id: string) => call<EmailAlerts>('GET', `projects/${id}/alerts`),
+  saveEmailAlerts: (id: string, update: EmailAlertsUpdate) => call<EmailAlerts>('PUT', `projects/${id}/alerts`, update),
+  /** A test email with the saved settings: the SMTP server's reply either way. */
+  testEmail: (id: string) => call<TestEmailReply>('POST', `projects/${id}/alerts/test`),
   /** Connect a backend to a project: it gets its own DSN. */
   addBackend: (id: string, name: string) => call<Project>('POST', `projects/${id}/backends`, { name }),
   renameBackend: (id: string, backend: string, name: string) => call<Project>('PATCH', `projects/${id}/backends/${backend}`, { name }),

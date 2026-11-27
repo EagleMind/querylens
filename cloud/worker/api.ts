@@ -11,6 +11,13 @@
 //   PATCH  /api/0/projects/<id>  {name}
 //   PUT    /api/0/projects/<id>/settings
 //
+// Email alerts, through the project's own SMTP server (dashboard only; the password is never
+// sent back, only whether it's set):
+//
+//   GET    …/<id>/alerts
+//   PUT    …/<id>/alerts  {smtp?, password?, rules?}
+//   POST   …/<id>/alerts/test                   send a test email; the server's reply
+//
 // A project's backends, each with its own DSN:
 //
 //   POST   …/<id>/backends  {name, key?}        connect one
@@ -35,6 +42,7 @@
 //   GET    …/<id>/queries?backend=&environment=&fingerprint=&hours=
 //   GET    …/<id>/environments
 import type { IssueStatus } from '../bindings/IssueStatus'
+import type { EmailAlertsUpdate } from '../shared/alerts'
 import type { DraftFilterRequest } from '../shared/api'
 import { type Exports, allProjects, info, project, publicOrigin, registry } from './backend'
 import { draft, issuePrompt, suggest, suggestionState } from './fixing'
@@ -151,6 +159,19 @@ export async function api(request: Request, env: Env, ns: Exports, url: URL, pat
       return json(await stub.updateSettings(await readJson(request)))
     case 'environments':
       return json(await stub.environments())
+    case 'alerts': {
+      if (sub === 'test' && !tail) {
+        if (method !== 'POST') return fail(405, 'Method not allowed.')
+        return json(await stub.testEmail())
+      }
+      if (sub) return fail(404, 'No such endpoint.')
+      if (method === 'PUT') {
+        const result = await stub.updateEmailAlerts(await readJson<EmailAlertsUpdate>(request), url.origin)
+        return result.ok ? json(result.alerts) : fail(result.status, result.message)
+      }
+      if (method !== 'GET') return fail(405, 'Method not allowed.')
+      return json(await stub.emailAlerts())
+    }
     case 'backends': {
       if (!sub) {
         if (method !== 'POST') return fail(405, 'Method not allowed.')

@@ -12,6 +12,9 @@
 // It also keeps what fixing an issue takes (`issueContext`: the code around it when the SDK
 // sends source context, the request it was last seen in), the releases each environment
 // reported (for `regressions`), and the latest AI suggestion per issue.
+// Email alerts (alerts/): issues that are new or regressed and match the project's rules are
+// queued as they're recorded and sent from the alarm, so ingestion never waits on SMTP. The
+// SMTP password stays here: the dashboard only learns whether it's set.
 import { DurableObject } from 'cloudflare:workers'
 
 import type { Backend } from '../bindings/Backend'
@@ -33,7 +36,24 @@ import type { ProjectSettings } from '../bindings/ProjectSettings'
 import type { QueryShape } from '../bindings/QueryShape'
 import type { SourceSnippet } from '../bindings/SourceSnippet'
 import type { StoredRequest } from '../bindings/StoredRequest'
+import type { AlertDelivery, EmailAlerts, EmailAlertsUpdate, TestEmailReply } from '../shared/alerts'
 import type { IssueContext, Regression, RegressionReport, Suggestion } from '../shared/api'
+import { mime } from './alerts/mime'
+import {
+  type AlertFacts,
+  AlertSettingsError,
+  EMPTY_ALERTS,
+  type IssueChange,
+  type StoredAlerts,
+  alertMail,
+  cooledDown,
+  matches,
+  mergeAlerts,
+  notReady,
+  testMail,
+} from './alerts/rules'
+import { type Envelope, SmtpError, type SmtpServer, sendMail } from './alerts/smtp'
+import { dial } from './alerts/socket'
 import { type ReleaseSeen, type ShapeTotals, comparison, judge } from './analysis/regressions'
 import { digest } from './core'
 import { randomHex, sameSecret } from './http'
@@ -70,6 +90,11 @@ const SOURCES_PER_ISSUE = 3
 const REGRESSIONS = 20
 const REGRESSION_LINKS = 10
 const LINK_SEARCH_REQUESTS = 2000
+/** Alert emails sent per alarm run, queued at most, and tries before one is dropped. */
+const ALERTS_PER_RUN = 20
+const ALERT_QUEUE_MAX = 200
+const ALERT_TRIES = 3
+const ALERT_RETRY_MS = 60_000
 /** Backends per project, disconnected ones included. */
 export const MAX_BACKENDS = 50
 
@@ -176,6 +201,17 @@ const SCHEMA = `
     rows REAL NOT NULL,
     PRIMARY KEY (backend, environment, fingerprint, hour)
   );
+  CREATE TABLE IF NOT EXISTS alert_queue (
+    id INTEGER PRIMARY KEY,
+    issue_id INTEGER NOT NULL,
+    change TEXT NOT NULL,
+    request_id INTEGER,
+    seq INTEGER,
+    duration_ms REAL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    not_before INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS alert_sent (issue_id INTEGER PRIMARY KEY, at INTEGER NOT NULL);
 `
 
 /**
@@ -210,6 +246,17 @@ interface BackendRow {
 
 /** What changing a backend came to: its id, or why not. */
 export type BackendChange = { ok: true; id: string } | { ok: false; status: 404 | 409; message: string }
+
+export type AlertsChange = { ok: true; alerts: EmailAlerts } | { ok: false; status: 400 | 404; message: string }
+
+/** An issue that became new or regressed in a request, before it's checked against the rules. */
+interface AlertCandidate {
+  issue: Issue
+  change: IssueChange
+  /** The statement of the request to link to (`null`: not in the stored request), and its time. */
+  seq: number | null
+  durationMs: number | null
+}
 
 export type IngestResult = { ok: true; config: ProjectSettings } | { ok: false; status: 401 | 400; message: string }
 
@@ -297,6 +344,8 @@ export class Project extends DurableObject<Env> {
   private backendRows: BackendRow[] = []
   /** When each backend last sent anything; stored at most hourly (rows written are scarce). */
   private readonly lastSeen = new Map<string, string>()
+  /** The email alert settings, read on every envelope with a new issue. */
+  private alertsCache: StoredAlerts | null = null
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
@@ -365,6 +414,7 @@ export class Project extends DurableObject<Env> {
       this.setMeta('created_at', new Date().toISOString())
     })
     // Daily housekeeping (old statistics).
+    this.setMeta('housekeeping_at', String(Date.now() + 24 * HOUR_MS))
     await this.ctx.storage.setAlarm(Date.now() + 24 * HOUR_MS)
   }
 
@@ -506,11 +556,15 @@ export class Project extends DurableObject<Env> {
 
     const b = backend.id
     const live: LiveEvent[] = []
+    let queued = 0
     this.ctx.storage.transactionSync(() => {
       for (const txn of d.transactions) {
         const at = iso(txn.start)
-        const findings = this.recordFindings(b, d, txn, at, live)
-        live.push({ type: 'transaction', ...this.recordRequest(b, d, txn, at, findings) })
+        const candidates: AlertCandidate[] = []
+        const findings = this.recordFindings(b, d, txn, at, live, candidates)
+        const request = this.recordRequest(b, d, txn, at, findings)
+        live.push({ type: 'transaction', ...request })
+        queued += this.queueAlerts(candidates, request.id)
       }
       this.recordStats(b, d)
       this.recordRelease(b, d)
@@ -532,11 +586,19 @@ export class Project extends DurableObject<Env> {
       })
     }
     this.broadcast(live)
+    if (queued > 0) await this.alarmSoon()
     return { ok: true, config: settings }
   }
 
   /** Fold one request's findings into their issues; returns them for the live feed. */
-  private recordFindings(b: string, d: Digest, txn: DigestedTransaction, at: string, live: LiveEvent[]): LiveFinding[] {
+  private recordFindings(
+    b: string,
+    d: Digest,
+    txn: DigestedTransaction,
+    at: string,
+    live: LiveEvent[],
+    candidates: AlertCandidate[],
+  ): LiveFinding[] {
     if (txn.findings.length === 0) return []
     const statements = JSON.stringify(trimStatements(txn.statements, EVENT_STATEMENTS, STORED_SQL))
     return txn.findings.map((f) => {
@@ -558,7 +620,10 @@ export class Project extends DurableObject<Env> {
         issue.id,
         EVENTS_PER_ISSUE,
       )
-      if (isNew || regressed) live.push({ type: 'issue', issue, regressed })
+      if (isNew || regressed) {
+        live.push({ type: 'issue', issue, regressed })
+        candidates.push({ issue, change: regressed ? 'regressed' : 'new', ...this.statementOf(txn, f.finding.fingerprint) })
+      }
       return { issueId: issue.id, fingerprint: f.finding.fingerprint, kind: f.finding.kind, severity: f.finding.severity, title: f.finding.title }
     })
   }
@@ -743,12 +808,212 @@ export class Project extends DurableObject<Env> {
     }
   }
 
+  /** One alarm does both jobs: daily housekeeping (`housekeeping_at`) and queued alert emails. */
   async alarm(): Promise<void> {
-    const cutoff = Math.floor(Date.now() / HOUR_MS) - STATS_RETENTION_HOURS
-    this.sql.exec('DELETE FROM query_stats WHERE hour < ?', cutoff)
-    this.sql.exec('DELETE FROM sources WHERE rowid NOT IN (SELECT rowid FROM sources ORDER BY updated_at DESC LIMIT ?)', SOURCES_KEPT)
-    this.sql.exec('DELETE FROM requests WHERE at < ?', new Date(Date.now() - HISTORY_DAYS * 24 * HOUR_MS).toISOString())
-    await this.ctx.storage.setAlarm(Date.now() + 24 * HOUR_MS)
+    if (Date.now() >= Number(this.meta('housekeeping_at') ?? 0)) {
+      const cutoff = Math.floor(Date.now() / HOUR_MS) - STATS_RETENTION_HOURS
+      this.sql.exec('DELETE FROM query_stats WHERE hour < ?', cutoff)
+      this.sql.exec('DELETE FROM sources WHERE rowid NOT IN (SELECT rowid FROM sources ORDER BY updated_at DESC LIMIT ?)', SOURCES_KEPT)
+      this.sql.exec('DELETE FROM requests WHERE at < ?', new Date(Date.now() - HISTORY_DAYS * 24 * HOUR_MS).toISOString())
+      this.setMeta('housekeeping_at', String(Date.now() + 24 * HOUR_MS))
+    }
+    try {
+      await this.sendQueuedAlerts()
+    } finally {
+      await this.scheduleAlarm()
+    }
+  }
+
+  /** The next alarm: the next housekeeping, or sooner for queued emails. */
+  private async scheduleAlarm() {
+    const housekeeping = Number(this.meta('housekeeping_at') ?? 0) || Date.now() + 24 * HOUR_MS
+    const { next } = this.sql.exec<{ next: number | null }>('SELECT MIN(not_before) AS next FROM alert_queue').one()
+    await this.ctx.storage.setAlarm(Math.max(Date.now(), Math.min(housekeeping, next ?? Number.POSITIVE_INFINITY)))
+  }
+
+  /** Wake up now for queued emails, unless an alarm already is due. */
+  private async alarmSoon() {
+    const at = await this.ctx.storage.getAlarm()
+    if (at === null || at > Date.now()) await this.ctx.storage.setAlarm(Date.now())
+  }
+
+  // ───────────────────────────── email alerts ─────────────────────────────
+
+  private storedAlerts(): StoredAlerts {
+    if (!this.alertsCache) {
+      const raw = this.meta('alerts')
+      const saved = raw ? (JSON.parse(raw) as Partial<StoredAlerts>) : {}
+      this.alertsCache = {
+        smtp: { ...EMPTY_ALERTS.smtp, ...saved.smtp },
+        rules: { ...EMPTY_ALERTS.rules, ...saved.rules },
+        dashboardUrl: saved.dashboardUrl ?? null,
+      }
+    }
+    return this.alertsCache
+  }
+
+  private lastDelivery(): AlertDelivery | null {
+    const raw = this.meta('alerts_last')
+    return raw ? (JSON.parse(raw) as AlertDelivery) : null
+  }
+
+  private recordDelivery(subject: string, ok: boolean, reply: string) {
+    const last: AlertDelivery = { at: new Date().toISOString(), ok, reply: reply.slice(0, 500), subject: subject.slice(0, 300) }
+    this.setMeta('alerts_last', JSON.stringify(last))
+  }
+
+  /** The settings as the dashboard sees them: never the password, only whether it's set. */
+  async emailAlerts(): Promise<EmailAlerts | null> {
+    if (!this.meta('id')) return null
+    const { smtp, rules } = this.storedAlerts()
+    return { smtp, rules, passwordSet: Boolean(this.meta('smtp_password')), last: this.lastDelivery() }
+  }
+
+  /** Save the dashboard's changes; `dashboardUrl` is where links in emails point. */
+  async updateEmailAlerts(patch: EmailAlertsUpdate, dashboardUrl: string): Promise<AlertsChange> {
+    if (!this.meta('id')) return { ok: false, status: 404, message: 'No such project.' }
+    let next: StoredAlerts
+    try {
+      next = { ...mergeAlerts(this.storedAlerts(), patch), dashboardUrl }
+    } catch (e) {
+      if (e instanceof AlertSettingsError) return { ok: false, status: 400, message: e.message }
+      throw e
+    }
+    this.ctx.storage.transactionSync(() => {
+      this.setMeta('alerts', JSON.stringify(next))
+      if (typeof patch?.password === 'string') {
+        if (patch.password) this.setMeta('smtp_password', patch.password.slice(0, 1024))
+        else this.sql.exec("DELETE FROM meta WHERE key = 'smtp_password'")
+      }
+      // Turned off: nothing queued goes out.
+      if (!next.rules.enabled) this.sql.exec('DELETE FROM alert_queue')
+    })
+    this.alertsCache = next
+    return { ok: true, alerts: (await this.emailAlerts()) as EmailAlerts }
+  }
+
+  private smtpServer(alerts: StoredAlerts): SmtpServer {
+    const { smtp } = alerts
+    return {
+      host: smtp.host,
+      port: smtp.port,
+      security: smtp.security,
+      username: smtp.username,
+      password: this.meta('smtp_password') ?? '',
+      hello: smtp.from.split('@')[1] || 'querylens',
+    }
+  }
+
+  /** Send a test email with the saved settings: the server's reply, or where and why it failed. */
+  async testEmail(): Promise<TestEmailReply> {
+    const alerts = this.storedAlerts()
+    const missing = notReady(alerts.smtp, Boolean(this.meta('smtp_password')))
+    if (missing) return { ok: false, reply: missing }
+    const mail = testMail(this.meta('name') ?? 'QueryLens', alerts.smtp)
+    try {
+      const [reply] = await sendMail(dial, this.smtpServer(alerts), [{ from: mail.from, to: mail.to, data: mime(mail) }])
+      this.recordDelivery(mail.subject, true, reply)
+      return { ok: true, reply }
+    } catch (e) {
+      const reply = e instanceof SmtpError ? e.message : String(e)
+      this.recordDelivery(mail.subject, false, reply)
+      return { ok: false, reply }
+    }
+  }
+
+  /** The statement of a request a finding points at: its slowest run of the shape. */
+  private statementOf(txn: DigestedTransaction, fingerprint: string): { seq: number | null; durationMs: number | null } {
+    let slowest: CapturedStatement | null = null
+    for (const s of txn.statements) if (s.fingerprint === fingerprint && (!slowest || s.durationMs > slowest.durationMs)) slowest = s
+    if (!slowest) return { seq: null, durationMs: null }
+    // The query report opens statements of the stored request, which keeps the first ones only.
+    const stored = txn.statements.slice(0, HISTORY_STATEMENTS)
+    const linked = stored.includes(slowest) ? slowest : stored.find((s) => s.fingerprint === fingerprint)
+    return { seq: linked?.seq ?? null, durationMs: slowest.durationMs }
+  }
+
+  /** Queue the candidates that match the rules and aren't cooling down; returns how many. Runs in ingest's transaction. */
+  private queueAlerts(candidates: AlertCandidate[], requestId: number): number {
+    if (candidates.length === 0) return 0
+    const { rules } = this.storedAlerts()
+    if (!rules.enabled) return 0
+    const now = Date.now()
+    let queued = 0
+    for (const c of candidates) {
+      if (!matches(rules, c.issue, c.change)) continue
+      const last = this.sql.exec<{ at: number }>('SELECT at FROM alert_sent WHERE issue_id = ?', c.issue.id).toArray()[0]
+      if (!cooledDown(last?.at ?? null, now, rules.cooldownMinutes)) continue
+      const { n } = this.sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM alert_queue').one()
+      if (n >= ALERT_QUEUE_MAX) break
+      this.sql.exec('INSERT OR REPLACE INTO alert_sent (issue_id, at) VALUES (?, ?)', c.issue.id, now)
+      this.sql.exec(
+        'INSERT INTO alert_queue (issue_id, change, request_id, seq, duration_ms, not_before) VALUES (?, ?, ?, ?, ?, ?)',
+        c.issue.id,
+        c.change,
+        c.seq === null ? null : requestId,
+        c.seq,
+        c.durationMs,
+        now,
+      )
+      queued++
+    }
+    return queued
+  }
+
+  /** Send what's due in the queue, in one SMTP session. A failure is retried a few times, then dropped. */
+  private async sendQueuedAlerts() {
+    const now = Date.now()
+    const rows = this.sql.exec('SELECT * FROM alert_queue WHERE not_before <= ? ORDER BY id LIMIT ?', now, ALERTS_PER_RUN).toArray()
+    if (rows.length === 0) return
+    const alerts = this.storedAlerts()
+    const projectId = this.meta('id')
+    const missing = notReady(alerts.smtp, Boolean(this.meta('smtp_password')))
+    if (!alerts.rules.enabled || missing || !projectId) {
+      if (missing && alerts.rules.enabled) this.recordDelivery('Alert', false, `Not sent: ${missing}`)
+      this.sql.exec('DELETE FROM alert_queue WHERE id <= ?', Number(rows[rows.length - 1].id))
+      return
+    }
+    const project = { id: projectId, name: this.meta('name') ?? projectId }
+    const batch: { id: number; attempts: number; subject: string; envelope: Envelope }[] = []
+    for (const r of rows) {
+      const detail = await this.issue(Number(r.issue_id))
+      if (!detail || detail.issue.status === 'ignored') {
+        this.sql.exec('DELETE FROM alert_queue WHERE id = ?', r.id)
+        continue
+      }
+      const facts: AlertFacts = {
+        project,
+        backend: this.backendRows.find((b) => b.id === detail.issue.backend)?.name ?? null,
+        issue: detail.issue,
+        change: r.change as IssueChange,
+        sql: detail.sampleSql,
+        durationMs: r.duration_ms === null ? null : Number(r.duration_ms),
+        report: r.request_id === null || r.seq === null ? null : { request: Number(r.request_id), seq: Number(r.seq) },
+        dashboardUrl: alerts.dashboardUrl,
+      }
+      const mail = alertMail(facts, alerts.smtp)
+      batch.push({ id: Number(r.id), attempts: Number(r.attempts), subject: mail.subject, envelope: { from: mail.from, to: mail.to, data: mime(mail) } })
+    }
+    if (batch.length === 0) return
+    let sent = 0
+    try {
+      const replies = await sendMail(
+        dial,
+        this.smtpServer(alerts),
+        batch.map((m) => m.envelope),
+      )
+      sent = replies.length
+      this.recordDelivery(batch[batch.length - 1].subject, true, replies[replies.length - 1])
+    } catch (e) {
+      sent = e instanceof SmtpError ? e.sent : 0
+      this.recordDelivery(batch[sent]?.subject ?? 'Alert', false, e instanceof SmtpError ? e.message : String(e))
+    }
+    this.ctx.storage.transactionSync(() => {
+      batch.forEach((m, i) => {
+        if (i < sent || m.attempts + 1 >= ALERT_TRIES) this.sql.exec('DELETE FROM alert_queue WHERE id = ?', m.id)
+        else this.sql.exec('UPDATE alert_queue SET attempts = attempts + 1, not_before = ? WHERE id = ?', now + ALERT_RETRY_MS * 2 ** m.attempts, m.id)
+      })
+    })
   }
 
   // ───────────────────────────── reading ─────────────────────────────
