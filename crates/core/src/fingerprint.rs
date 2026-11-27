@@ -12,8 +12,38 @@ pub fn fnv1a(bytes: &[u8]) -> String {
     format!("{h:016x}")
 }
 
+/// The last few characters of `s`: enough to see the operator or keyword before a literal.
+fn tail(s: &str) -> &str {
+    let start = s.char_indices().rev().nth(11).map_or(0, |(i, _)| i);
+    &s[start..]
+}
+
+/// Right after a JSON operator (`->`, `->>`, `#>`, `#>>`): its operand is a key, an index
+/// or a path, part of the statement's structure.
+fn after_json_arrow(out: &str) -> bool {
+    let t = tail(out).trim_end();
+    t.ends_with("->") || t.ends_with("->>") || t.ends_with("#>") || t.ends_with("#>>")
+}
+
+/// `'2 months'` or (scrubbed by the SDK) `'? months'` after `interval`: its unit, the amount
+/// being the value. `body` is the literal without its quotes, lowercased.
+fn interval_unit(out: &str, body: &str) -> Option<String> {
+    let t = tail(out).trim_end();
+    let keyword = t.strip_suffix("interval").is_some_and(|before| !before.chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_'));
+    if !keyword {
+        return None;
+    }
+    let (amount, unit) = body.trim().split_once(char::is_whitespace)?;
+    let amount = amount.strip_prefix('-').unwrap_or(amount);
+    let numeric = amount == "?" || (!amount.is_empty() && amount.chars().all(|c| c.is_ascii_digit() || c == '.'));
+    let unit = unit.trim();
+    (numeric && !unit.is_empty() && unit.chars().all(|c| c.is_ascii_alphabetic() || c == ' ')).then(|| unit.to_string())
+}
+
 /// Normalize SQL so that the same statement with different literals, parameters,
-/// casing, whitespace, comments or IN-list lengths maps to one fingerprint.
+/// casing, whitespace, comments or IN-list lengths maps to one fingerprint. Parts of a
+/// literal that are the statement's structure stay, as the SDK's scrubber keeps them: JSON
+/// path operands (`->'key'`, `->>0`, `'$.a'`) and interval units (`interval '? months'`).
 pub fn normalize_sql(sql: &str) -> String {
     let lower = sql.trim().trim_end_matches(';').to_lowercase();
     let chars: Vec<char> = lower.chars().collect();
@@ -25,6 +55,7 @@ pub fn normalize_sql(sql: &str) -> String {
         let prev_ident = out.chars().next_back().is_some_and(is_ident);
         if c == '\'' {
             // String literal, with '' escapes.
+            let start = i;
             i += 1;
             while i < chars.len() {
                 if chars[i] == '\'' {
@@ -36,8 +67,16 @@ pub fn normalize_sql(sql: &str) -> String {
                 }
                 i += 1;
             }
-            out.push('?');
             i += 1;
+            let literal: String = chars[start..i.min(chars.len())].iter().collect();
+            let body = literal.get(1..literal.len().saturating_sub(1)).unwrap_or("");
+            if after_json_arrow(&out) || body.starts_with("$.") || body.starts_with("$[") || body == "$" {
+                out.push_str(&literal);
+            } else if let Some(unit) = interval_unit(&out, body) {
+                out.push_str(&format!("'? {unit}'"));
+            } else {
+                out.push('?');
+            }
         } else if c == '"' || c == '`' {
             // Quoted identifier (PostgreSQL "…", MySQL `…`): copied as is (it may contain digits).
             let start = i;
@@ -65,10 +104,16 @@ pub fn normalize_sql(sql: &str) -> String {
             }
             out.push('?');
         } else if c.is_ascii_digit() && !prev_ident {
+            let start = i;
             while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
                 i += 1;
             }
-            out.push('?');
+            if after_json_arrow(&out) {
+                // An array index (`tasks->0`): part of the path.
+                out.extend(&chars[start..i]);
+            } else {
+                out.push('?');
+            }
         } else if c.is_whitespace() {
             while i < chars.len() && chars[i].is_whitespace() {
                 i += 1;
@@ -145,6 +190,17 @@ mod tests {
     fn mysql_backticks_and_placeholders() {
         assert_eq!(normalize_sql("SELECT * FROM `2fa_codes` WHERE `t1`.`id` IN (?, ?) LIMIT 1"), "select * from `2fa_codes` where `t1`.`id` in (?) limit ?");
         assert_eq!(query_fp("SELECT * FROM `users` WHERE `id` = 7"), query_fp("select * from `users` where `id` = ?"));
+    }
+
+    #[test]
+    fn json_paths_and_interval_units_are_structure() {
+        let a = "SELECT 1 FROM orders o WHERE o.tasks->0->>'associatedName' ILIKE $1 AND o.at > now() - INTERVAL '2 months'";
+        assert_eq!(normalize_sql(a), "select ? from orders o where o.tasks->0->>'associatedname' ilike ? and o.at > now() - interval '? months'");
+        // Another key, or another unit, is another statement; another amount is not.
+        assert_ne!(query_fp(a), query_fp(&a.replace("associatedName", "assignee")));
+        assert_ne!(query_fp(a), query_fp(&a.replace("months", "days")));
+        assert_eq!(query_fp(a), query_fp(&a.replace("'2 months'", "'6 months'")));
+        assert_eq!(normalize_sql("select json_extract(doc, '$.a[0]') from t where d = '$5'"), "select json_extract(doc, '$.a[0]') from t where d = ?");
     }
 
     #[test]

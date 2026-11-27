@@ -6,6 +6,10 @@
   needed them. That covers the `SET time_zone` on each new MySQL connection, a pool's
   validation query, and the BEGIN/COMMIT of a managed transaction. They used to show up with
   no line of your code.
+- Scrubbed SQL keeps what is structure, not data: JSON path operands (`tasks->0->>'name'`,
+  `data #>> '{a,b}'`, MySQL `'$.kind'` paths) and interval units (`INTERVAL '2 months'` is
+  sent as `INTERVAL '? months'`). Queries using these now group by the key or unit they use,
+  so they get new fingerprints: their earlier issues stay as they were.
 - A problem is sent again at most once per project-set window (`resendMs`, 10 minutes by
   default), instead of every 30 seconds.
 
