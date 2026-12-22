@@ -29,7 +29,7 @@ const { findProblems, joinedAggregate, shapeKey } = require('./problems.cjs');
 const { createResend } = require('./resend.cjs');
 const { createSourceReader } = require('./source.cjs');
 
-const SDK = 'querylens-node/0.3.0';
+const SDK = 'querylens-node/0.4.1';
 const MAX_QUERIES = 1000;
 const MAX_PARAM = 2000;
 const FLUSH_MS = 5000;
