@@ -8,6 +8,7 @@ use ts_rs::TS;
 use super::envelope::{self, Stats};
 use super::evaluate::{Found, evaluate};
 use super::model::{ProjectSettings, SourceSnippet};
+use super::repeats::{self, RepeatRow};
 use crate::capture::detect::Thresholds;
 use crate::capture::sql::{comments, shape};
 use crate::fingerprint;
@@ -35,6 +36,8 @@ pub struct Digest {
     pub release: Option<String>,
     pub transactions: Vec<DigestedTransaction>,
     pub stats: Vec<StatRow>,
+    /// Requests that showed a problem and weren't sent, per issue they belong to.
+    pub repeats: Vec<RepeatRow>,
     /// Application code around origins, from SDKs with source context on.
     pub sources: Vec<SourceSnippet>,
     /// Recognised in this envelope, when it differs from the request's.
@@ -120,6 +123,7 @@ pub fn digest(req: &DigestRequest) -> Digest {
         release: env.release,
         transactions,
         stats: stat_rows(&env.stats),
+        repeats: env.repeats.iter().flat_map(repeats::rows).collect(),
         sources: env.sources.iter().filter_map(|s| s.snippet()).collect(),
         orm: learned,
         skipped: env.skipped as u32,

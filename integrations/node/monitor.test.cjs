@@ -211,7 +211,8 @@ test('value profiles go with scrubbed statements: what the values were like, nev
   ]);
   // Positional `?`: the next bound value; one more `?` than values gives nothing to profile.
   assert.deepEqual(my.vp, [{ t: 'text', len: 8 }, { t: 'text', len: 8, w: 'end' }, null]);
-  assert.ok(!JSON.stringify(backend.bodies[0]).includes('ada'), 'the values themselves stay in the app');
+  // Not 'ada': a value hash, in hex, can contain it.
+  assert.ok(!JSON.stringify(backend.bodies[0]).includes('lovelace'), 'the values themselves stay in the app');
 });
 
 test('wildcard searches and counts over joins are sent for the backend to check, even unsampled', async () => {

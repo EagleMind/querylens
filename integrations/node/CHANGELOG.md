@@ -17,6 +17,15 @@
   check (inflated counts, conditions no index can use), sampled or not.
 - A problem is sent again at most once per project-set window (`resendMs`, 10 minutes by
   default), instead of every 30 seconds.
+- **Totals cover every request.** The requests held back in that window are counted and
+  reported (every 15 minutes in production, every minute elsewhere), so an issue's request
+  count and time cost are the app's, not those of the requests sent. Needs a backend newer
+  than 0.7.0; older ones ignore the counts.
+- The window is per statement, not only per route and kind of problem: a second N+1 on a route
+  no longer waits behind the first. At most 20 requests with problems are sent per route and
+  window.
+- Loops whose statements differ only by the length of a list (`IN (?, ?)`) are noticed, and,
+  with `sendValues`, loops whose values are written in the SQL.
 
 ## 0.3.0
 

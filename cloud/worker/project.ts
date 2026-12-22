@@ -7,8 +7,10 @@
 // Evaluation (what's wrong in a request) is querylens-core's job (`digest`); this class
 // decides what to remember. Everything an SDK sends is kept under the backend whose key it
 // used: issues are keyed by the finding's stable id per backend and environment, a resolved
-// issue seen again comes back flagged as regressed, an ignored one stays ignored. Each backend
-// has its own ORM, releases and source code.
+// issue seen again comes back flagged as regressed (see issues/reopen.ts), an ignored one stays
+// ignored. SDKs send a problem once per window and count the requests they held back; the
+// counts go to the issues seen on the same route (`issue_routes`), so totals cover every
+// request. Each backend has its own ORM, releases and source code.
 // It also keeps what fixing an issue takes (`issueContext`: the code around it when the SDK
 // sends source context, the request it was last seen in), the releases each environment
 // reported (for `regressions`), and the latest AI suggestion per issue.
@@ -57,6 +59,7 @@ import { dial } from './alerts/socket'
 import { type ReleaseSeen, type ShapeTotals, comparison, judge } from './analysis/regressions'
 import { digest } from './core'
 import { randomHex, sameSecret } from './http'
+import { cameBack } from './issues/reopen'
 
 export const DEFAULT_SETTINGS: ProjectSettings = {
   slowMs: 100,
@@ -147,6 +150,11 @@ const SCHEMA = `
     statements_json TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS issue_events_latest ON issue_events (issue_id, id DESC);
+  CREATE TABLE IF NOT EXISTS issue_routes (
+    issue_id INTEGER NOT NULL,
+    transaction_name TEXT NOT NULL,
+    PRIMARY KEY (issue_id, transaction_name)
+  ) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS requests (
     id INTEGER PRIMARY KEY,
     backend TEXT NOT NULL,
@@ -571,6 +579,7 @@ export class Project extends DurableObject<Env> {
         live.push({ type: 'transaction', ...request })
         queued += this.queueAlerts(candidates, request.id)
       }
+      this.recordRepeats(b, d)
       this.recordStats(b, d)
       this.recordRelease(b, d)
       this.recordSources(b, d.sources)
@@ -608,6 +617,7 @@ export class Project extends DurableObject<Env> {
     const statements = JSON.stringify(trimStatements(txn.statements, EVENT_STATEMENTS, STORED_SQL))
     return txn.findings.map((f) => {
       const { issue, isNew, regressed } = this.upsertIssue(b, d, txn, at, f)
+      this.sql.exec('INSERT OR IGNORE INTO issue_routes (issue_id, transaction_name) VALUES (?, ?)', issue.id, txn.name)
       this.sql.exec(
         `INSERT INTO issue_events (issue_id, at, release, transaction_name, duration_ms, finding_json, statements_json)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -638,7 +648,7 @@ export class Project extends DurableObject<Env> {
     const fix = finding.fix ? JSON.stringify(finding.fix) : null
     const current = this.sql
       .exec(
-        'SELECT id, status, severity, origins_json FROM issues WHERE backend = ? AND environment = ? AND key = ?',
+        'SELECT id, status, severity, origins_json, resolved_at FROM issues WHERE backend = ? AND environment = ? AND key = ?',
         b,
         d.environment,
         finding.id,
@@ -675,17 +685,14 @@ export class Project extends DurableObject<Env> {
         .one()
       return { issue: issueFromRow(row), isNew: true, regressed: false }
     }
-    const regressed = current.status === 'resolved'
+    const regressed = current.status === 'resolved' && this.cameBack(b, d, at, current.resolved_at as string | null)
     const severity =
       SEVERITY_RANK[finding.severity] > SEVERITY_RANK[String(current.severity)] ? finding.severity : String(current.severity)
     const origins = mergeOrigins(JSON.parse(String(current.origins_json)) as OriginCount[], finding.origins)
     const row = this.sql
       .exec(
         `UPDATE issues SET severity = ?, title = ?, detail = ?, sample_sql = ?, parent_sql = ?, transaction_name = ?,
-           origins_json = ?, fix_json = ?,
-           status = CASE WHEN status = 'resolved' THEN 'unresolved' ELSE status END,
-           regressed = CASE WHEN status = 'resolved' THEN 1 ELSE regressed END,
-           resolved_at = CASE WHEN status = 'resolved' THEN NULL ELSE resolved_at END,
+           origins_json = ?, fix_json = ?,${regressed ? " status = 'unresolved', regressed = 1, resolved_at = NULL," : ''}
            times_seen = times_seen + 1, occurrences = occurrences + ?, impact_ms = impact_ms + ?,
            last_seen = MAX(last_seen, ?), first_release = COALESCE(first_release, ?), last_release = COALESCE(?, last_release)
          WHERE id = ? RETURNING *`,
@@ -706,6 +713,56 @@ export class Project extends DurableObject<Env> {
       )
       .one()
     return { issue: issueFromRow(row), isNew: false, regressed }
+  }
+
+  /** Whether a resolved issue seen in a request that started `at` is back, or it's an echo from before the fix. */
+  private cameBack(b: string, d: Digest, at: string, resolvedAt: string | null): boolean {
+    const releases = this.sql
+      .exec('SELECT release, first_seen FROM releases WHERE backend = ? AND environment = ? ORDER BY first_seen DESC', b, d.environment)
+      .toArray()
+      .map((r): ReleaseSeen => ({ release: String(r.release), firstSeenMs: Number(r.first_seen) }))
+    return cameBack({ atMs: Date.parse(at), release: d.release }, resolvedAt ? Date.parse(resolvedAt) : null, releases, Date.now())
+  }
+
+  /**
+   * Add the requests an SDK held back to the issues they showed: those already seen on the
+   * same route, since the SDK's own check is broader than the evaluation. Only totals change:
+   * reopening an issue takes a request that was sent. One write per issue and report.
+   */
+  private recordRepeats(b: string, d: Digest) {
+    const totals = new Map<number, { requests: number; occurrences: number; impactMs: number; last: number }>()
+    for (const r of d.repeats) {
+      const found = this.sql
+        .exec<{ id: number }>(
+          `SELECT i.id FROM issues i JOIN issue_routes t ON t.issue_id = i.id AND t.transaction_name = ?
+           WHERE i.backend = ? AND i.environment = ? AND i.key IN (${r.keys.map(() => '?').join(', ')})
+           ORDER BY i.last_seen DESC LIMIT 1`,
+          r.transaction,
+          b,
+          d.environment,
+          ...r.keys,
+        )
+        .toArray()[0]
+      if (!found) continue
+      const t = totals.get(found.id) ?? { requests: 0, occurrences: 0, impactMs: 0, last: 0 }
+      totals.set(found.id, {
+        requests: t.requests + r.requests,
+        occurrences: t.occurrences + r.occurrences,
+        impactMs: t.impactMs + r.impactMs,
+        last: Math.max(t.last, r.last),
+      })
+    }
+    for (const [id, t] of totals) {
+      this.sql.exec(
+        `UPDATE issues SET times_seen = times_seen + ?, occurrences = occurrences + ?, impact_ms = impact_ms + ?,
+           last_seen = MAX(last_seen, ?) WHERE id = ?`,
+        t.requests,
+        t.occurrences,
+        t.impactMs,
+        iso(t.last),
+        id,
+      )
+    }
   }
 
   /** One row per request: the query history the dashboard lists and reports on. */

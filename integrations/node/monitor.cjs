@@ -3,10 +3,11 @@
 //
 // Per request (a *transaction*), the queries are buffered in memory. When the request
 // ends, a cheap local check decides whether it's worth sending: a statement repeated
-// in a row (N+1, loops), a slow, failing or large one, or too many statements. Those
-// requests are sent with all their statements, rate-limited per route and problem;
-// a sample of the others is sent for the dashboard's live feed. Separately, every
-// statement is counted into per-shape totals, sent once a minute.
+// in a row (N+1, loops), a slow, failing or large one, or too many statements (see
+// problems.cjs). Those requests are sent with all their statements, each problem once per
+// window, and the ones held back are counted (see resend.cjs); a sample of the others is
+// sent for the dashboard's live feed. Separately, every statement is counted into
+// per-shape totals.
 //
 // Values never leave the process unless `sendValues` is set: SQL is scrubbed (see
 // scrub.cjs), bound parameters are dropped, error messages lose quoted values. With
@@ -24,6 +25,8 @@ const { performance } = require('perf_hooks');
 
 const { scrub, scrubError, valueHash } = require('./scrub.cjs');
 const { slotProfiles } = require('./profile.cjs');
+const { findProblems, joinedAggregate, shapeKey } = require('./problems.cjs');
+const { createResend } = require('./resend.cjs');
 const { createSourceReader } = require('./source.cjs');
 
 const SDK = 'querylens-node/0.3.0';
@@ -33,6 +36,8 @@ const FLUSH_MS = 5000;
 /** Statistics periods: a live chart while developing, fewer writes in production. */
 const STATS_MS = 60_000;
 const STATS_MS_PRODUCTION = 300_000;
+/** Counts of the requests held back, in production; with the statistics elsewhere. */
+const REPEATS_MS_PRODUCTION = 900_000;
 const BACKGROUND_MS = 5000;
 const QUEUE_ITEMS = 200;
 const QUEUE_BYTES = 4 * 1024 * 1024;
@@ -43,7 +48,7 @@ const MAX_SOURCE_ORIGINS = 5000;
 const SOURCES_PER_FLUSH = 50;
 
 // Until the backend's first reply brings the project's settings. `resendMs`: a request with a
-// problem is sent again, for the same route and problem, at most this often.
+// problem is sent again, for the same route, statement and problem, at most this often.
 const DEFAULT_CONFIG = { slowMs: 100, loopMin: 5, chatty: 50, largeRows: 1000, liveSampleRate: 0.05, resendMs: 600_000 };
 
 const RELEASE_VARS = [
@@ -147,7 +152,7 @@ function createMonitor(options, env = process.env) {
   let disabled = false;
   let backoffUntil = 0;
   let failures = 0;
-  const lastSent = new Map();
+  const resend = createResend();
   const scrubCache = new Map();
   let stats = new Map();
   let statsStart = Date.now();
@@ -256,6 +261,12 @@ function createMonitor(options, env = process.env) {
     statsStart = Date.now();
   }
 
+  /** The requests with problems that weren't sent, so the backend's totals include them. */
+  function flushRepeats() {
+    const entries = resend.take();
+    if (entries.length > 0) enqueue({ type: 'repeats', entries });
+  }
+
   // ───────────────────────────── transactions ─────────────────────────────
 
   function startTransaction(name) {
@@ -302,37 +313,28 @@ function createMonitor(options, env = process.env) {
     if (t) endTransaction(t);
   }
 
-  /** Why a transaction is worth sending, or [] when it looks fine. */
-  /** COUNT / SUM (not DISTINCT, no GROUP BY) over a JOIN: may count joined rows. Per shape. */
-  function joinedAggregate(sql) {
-    let hit = aggregateCache.get(sql);
+  /** `joinedAggregate`, per shape. */
+  function cachedJoinedAggregate(key) {
+    let hit = aggregateCache.get(key);
     if (hit === undefined) {
-      hit = /\b(?:count|sum)\s*\(\s*(?!distinct\b)/i.test(sql) && /\bjoin\b/i.test(sql) && !/\bgroup\s+by\b/i.test(sql);
+      hit = joinedAggregate(key);
       if (aggregateCache.size >= SCRUB_CACHE) aggregateCache.delete(aggregateCache.keys().next().value);
-      aggregateCache.set(sql, hit);
+      aggregateCache.set(key, hit);
     }
     return hit;
   }
 
+  /** A statement as problems.cjs reads it: by shape, whether or not values are sent. */
+  function shaped(q) {
+    const mongo = q.dialect === 'mongo';
+    const shape = q.shape || (mongo ? { sql: q.sql } : scrubbed(q.sql, q.dialect));
+    if (shape.key === undefined) shape.key = shapeKey(shape.sql);
+    return { key: shape.key, sql: shape.sql, durationMs: q.durationMs, rows: q.rows, error: q.error, wildcard: q.wildcard, mongo };
+  }
+
+  /** Why a transaction is worth sending, per statement shape, or [] when it looks fine. */
   function problems(t) {
-    const out = new Set();
-    const counts = new Map();
-    for (const q of t.queries) {
-      // Executions per shape, consecutive or not: a superset of what the backend calls a
-      // loop (it allows a few statements in between), so no loop is missed here.
-      const key = q.shape ? q.shape.sql : q.sql;
-      const n = (counts.get(key) || 0) + 1;
-      counts.set(key, n);
-      if (n >= config.loopMin) out.add('loop');
-      if (q.durationMs >= config.slowMs) out.add('slow');
-      if (q.error) out.add('error');
-      if (q.rows >= config.largeRows) out.add('large');
-      // Checked by the backend, which needs to see them: a wildcard search, a count over a join.
-      if (q.wildcard) out.add('pattern');
-      if (q.dialect !== 'mongo' && joinedAggregate(key)) out.add('join');
-    }
-    if (t.queries.length >= config.chatty) out.add('chatty');
-    return [...out].sort();
+    return findProblems(t.queries.map(shaped), config, cachedJoinedAggregate);
   }
 
   function endTransaction(t) {
@@ -341,18 +343,8 @@ function createMonitor(options, env = process.env) {
     try {
       if (t.queries.length === 0) return;
       const found = problems(t);
-      let send = false;
-      if (found.length > 0) {
-        const signature = `${t.name}|${found.join(',')}`;
-        const last = lastSent.get(signature) || 0;
-        if (Date.now() - last >= (Number(config.resendMs) >= 0 ? Number(config.resendMs) : DEFAULT_CONFIG.resendMs)) {
-          if (lastSent.size >= 1000) lastSent.clear();
-          lastSent.set(signature, Date.now());
-          send = true;
-        }
-      } else {
-        send = Math.random() < sampleRate();
-      }
+      const resendMs = Number(config.resendMs) >= 0 ? Number(config.resendMs) : DEFAULT_CONFIG.resendMs;
+      const send = found.length > 0 ? resend.admit(t.name, found, Date.now(), resendMs) : Math.random() < sampleRate();
       if (!send) return;
       enqueue({
         type: 'transaction',
@@ -390,9 +382,12 @@ function createMonitor(options, env = process.env) {
   const statsMs = Number(options.statsInterval) || (environment === 'production' ? STATS_MS_PRODUCTION : STATS_MS);
   const statsTimer = setInterval(flushStats, statsMs);
   statsTimer.unref();
+  const repeatsTimer = setInterval(flushRepeats, environment === 'production' ? REPEATS_MS_PRODUCTION : statsMs);
+  repeatsTimer.unref();
   process.once('beforeExit', () => {
     endBackground();
     flushStats();
+    flushRepeats();
     void flush();
   });
 
@@ -407,6 +402,7 @@ function createMonitor(options, env = process.env) {
     async flush() {
       endBackground();
       flushStats();
+      flushRepeats();
       backoffUntil = 0;
       while (sending) await new Promise((ok) => setTimeout(ok, 10));
       await flush();

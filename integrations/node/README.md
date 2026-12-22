@@ -87,8 +87,11 @@ The `BEGIN` and `COMMIT` of interactive transactions have no line of code.
 
 - **Requests with problems.** Queries are buffered per HTTP request. When the request ends,
   it's sent with all its statements if it shows a problem: a statement repeated (N+1, loops),
-  a slow, failing or large one, or too many statements. The same problem on the same route is
-  sent at most once every 30 seconds.
+  a slow, failing or large one, or too many statements. The same problem (route, statement and
+  what's wrong with it) is sent once per window, a project setting: 10 minutes by default.
+- **Counts of the requests held back** in that window, per route and statement: how many, their
+  runs and their time, so an issue's totals cover every request. Every 15 minutes in
+  production, every minute elsewhere.
 - **A sample of the other requests**, for the live feed: the project's setting in production
   (5% by default), and all of them in other environments.
 - **Totals for every statement**, per statement shape: every 5 minutes in production, every

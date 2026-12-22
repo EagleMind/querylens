@@ -39,10 +39,12 @@ the user's `await`. Stacks are captured cheaply and only formatted if the reques
 `withTransaction(name, fn)` does the same for jobs, and anything else goes into 5-second
 "background" batches. Nothing happens without `QUERYLENS_DSN`.
 
-`monitor.cjs` decides what to send. When a transaction ends, a cheap local check runs: a
+`monitor.cjs` decides what to send. When a transaction ends, a cheap local check runs (`problems.cjs`): a
 shape repeated at least `loopMin` times, slow, failing or large statements, or at least
-`chatty` statements. It's a superset of what the backend flags, so nothing is missed. Flagged
-transactions are rate-limited to one per route and problem every 30 seconds. Clean ones are
+`chatty` statements. It's a superset of what the backend flags, so nothing is missed. A
+problem (route, statement shape, kind) is sent once per `resendMs` (10 minutes by default), at
+most 20 flagged transactions per route in that time. The ones held back are counted
+(`resend.cjs`) and reported as a `repeats` item, every 15 minutes in production. Clean ones are
 sampled: the project's `liveSampleRate` in production, all of them elsewhere. Every statement
 also goes into per-shape totals, reported every 5 minutes in production and every minute
 elsewhere. Batches go out every 5 seconds, gzipped, with exponential backoff (or
@@ -74,6 +76,7 @@ the core checks that its origin's line is among the lines and keeps at most 41.
 | `capture::detect` | Per-fingerprint stats; loops (runs of one fingerprint within 8 statements and 500 ms → N+1 with its parent, duplicate, looped writes); slow, large, failing, chatty |
 | `capture::orm` | Recognizes the ORM from SQL style; `OrmAdvisor` per ORM writes the fix (Sequelize with code, the rest generic) |
 | `monitor::envelope` | The SDK's wire format. A scrubbed statement's `vh` becomes one opaque parameter, so loop detection still tells N+1 (varying) from duplicate (same). |
+| `monitor::repeats` | Counts of requests held back → the finding ids they can belong to |
 | `monitor::evaluate` / `digest` | One transaction → findings with fixes; a whole envelope → everything the backend stores |
 | `model`, `monitor::model` | Shared types, exported to TypeScript (`cloud/bindings`) by ts-rs |
 
@@ -104,7 +107,11 @@ Everything fits the Workers Free plan, which sets the shape:
     its SDKs get 401, its history stays.
   - Upserts issues keyed by `(backend, environment, finding id)`: the same problem in two
     services is two issues, since different code runs it. Severity only rises and origins merge.
-    A resolved issue seen again reopens as regressed; an ignored one keeps counting.
+    A resolved issue seen again reopens as regressed; an ignored one keeps counting. A request
+    that started before the issue was resolved doesn't reopen it, nor does one from an older
+    release within an hour of a newer one's first report (`issues/reopen.ts`): a rollout.
+  - Adds the SDKs' `repeats` to the totals (requests, occurrences, time) of the issue already
+    seen on that route (`issue_routes`). They never create or reopen an issue.
   - Keeps the latest 10 events per issue (their statements, values scrubbed), the query
     history (one row per request sent: its first 100 statements and its findings; 7 days and
     the latest 20,000, trimmed every 500 requests and by the daily alarm) and hourly per-shape
@@ -140,7 +147,9 @@ Everything fits the Workers Free plan, which sets the shape:
   as a Bearer token (the live WebSocket takes it in the URL, which browsers require).
 
 Rows written are the free plan's scarcest resource (100,000 a day):
-- A finding costs 3 rows: the issue, the event, and pruning old events.
+- A finding costs 3 rows: the issue, the event, and pruning old events (one more the first
+  time an issue is seen on a route).
+- Requests held back cost one update per issue per report, however many there were.
 - Statistics cost one upsert per shape per report.
 - A known shape's `last_seen` is refreshed at most hourly.
 - Every request sent costs 1 row in the query history (plus its share of the trims).

@@ -4,6 +4,7 @@
 //! {"type":"header","sdk":"querylens-node/0.3.0","environment":"production","release":"4f2c1e0"}
 //! {"type":"transaction","name":"GET /orders/:id","start":1760950000000,"durationMs":41.2,"queries":[…]}
 //! {"type":"stats","start":1760950000000,"queries":[{"sql":"SELECT … = ?","calls":120,"totalMs":96.1,…}]}
+//! {"type":"repeats","entries":[{"name":"GET /orders/:id","sql":"SELECT … = ?","problems":["loop"],"requests":99,…}]}
 //! {"type":"source","origin":"src/orders.js:42","firstLine":35,"lines":["…", …]}
 //! ```
 //!
@@ -12,6 +13,8 @@
 //! sent each minute. In production the SDK scrubs values: literals become `?`, bound
 //! parameters are dropped, and each statement carries `vh`, an opaque hash of its values,
 //! so the server can still tell an N+1 (different values) from a repeated query.
+//! *Repeats* count the requests that showed a problem already sent for their route, and so
+//! weren't sent themselves: without them an issue's totals would only cover the requests sent.
 //! *Source* items are opt-in (`sourceContext`): the lines of application code around an
 //! `origin`, sent once per line of code, so fixes can be written against the real code.
 //! Pure: no I/O.
@@ -37,6 +40,8 @@ const MAX_SOURCE_LINES: usize = 41;
 const MAX_SOURCE_LINE: usize = 300;
 /// Source items kept per envelope.
 const MAX_SOURCES: usize = 200;
+/// Repeat counts kept per envelope; the SDK sends at most half as many per report.
+const MAX_REPEATS: usize = 1000;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -44,6 +49,7 @@ enum Item {
     Header(Header),
     Transaction(Transaction),
     Stats(Stats),
+    Repeats(Repeats),
     Source(Source),
 }
 
@@ -126,6 +132,41 @@ pub struct StatQuery {
     pub rows: f64,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct Repeats {
+    entries: Vec<Repeat>,
+}
+
+/// Requests of one route that showed the same problems with one statement shape and weren't
+/// sent, because a request showing them just was.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Repeat {
+    /// The route or job name; `None` for background work.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// A sample of the shape (always scrubbed); `None` when the problem is the whole request.
+    #[serde(default)]
+    pub sql: Option<String>,
+    /// What the SDK saw: loop, slow, large, error, pattern, join, chatty.
+    pub problems: Vec<String>,
+    pub requests: u32,
+    /// Runs of the statement in those requests, their time and their failures.
+    pub calls: u32,
+    #[serde(default)]
+    pub total_ms: f64,
+    #[serde(default)]
+    pub errors: u32,
+    /// When the last of them ended, epoch milliseconds.
+    pub last: f64,
+}
+
+impl Repeat {
+    pub fn name(&self) -> String {
+        transaction_name(&self.name)
+    }
+}
+
 /// The application's code around one `origin` (`file:line`), as the SDK read it.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -169,6 +210,7 @@ pub struct Envelope {
     pub release: Option<String>,
     pub transactions: Vec<Transaction>,
     pub stats: Vec<Stats>,
+    pub repeats: Vec<Repeat>,
     pub sources: Vec<Source>,
     /// Lines that weren't valid items.
     pub skipped: usize,
@@ -183,6 +225,10 @@ pub fn parse(body: &str) -> Envelope {
             Ok(Item::Header(h)) => header = h,
             Ok(Item::Transaction(t)) => env.transactions.push(t),
             Ok(Item::Stats(s)) => env.stats.push(s),
+            Ok(Item::Repeats(r)) => {
+                let room = MAX_REPEATS.saturating_sub(env.repeats.len());
+                env.repeats.extend(r.entries.into_iter().take(room));
+            }
             Ok(Item::Source(s)) if env.sources.len() < MAX_SOURCES => env.sources.push(s),
             Ok(Item::Source(_)) => env.skipped += 1,
             Err(_) => env.skipped += 1,
@@ -210,10 +256,14 @@ fn clip(sql: &str) -> String {
     sql[..end].to_string()
 }
 
+/// The route or job name; work outside any request is "background".
+fn transaction_name(name: &Option<String>) -> String {
+    label(name.clone()).unwrap_or_else(|| BACKGROUND.to_string())
+}
+
 impl Transaction {
-    /// The route or job name; work outside any request is "background".
     pub fn name(&self) -> String {
-        label(self.name.clone()).unwrap_or_else(|| BACKGROUND.to_string())
+        transaction_name(&self.name)
     }
 
     /// The statements, in start order, as the capture analysis reads them: one unit (this
