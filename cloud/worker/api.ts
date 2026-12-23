@@ -49,7 +49,7 @@ import { draft, issuePrompt, suggest, suggestionState } from './fixing'
 import { HttpError, authorized, fail, json, randomHex, readJson } from './http'
 import { type BackendChange, type IssueQuery, isBackendId } from './project'
 
-export const VERSION = '0.7.1'
+export const VERSION = '0.7.2'
 export const STATUSES: IssueStatus[] = ['unresolved', 'resolved', 'ignored']
 const DSN_KEY = /^[A-Za-z0-9_-]{16,64}$/
 
