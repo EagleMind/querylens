@@ -150,8 +150,12 @@ Rows written are the free plan's scarcest resource (100,000 a day):
 - A finding costs 3 rows: the issue, the event, and pruning old events (one more the first
   time an issue is seen on a route).
 - Requests held back cost one update per issue per report, however many there were.
-- Statistics cost one upsert per shape per report.
-- A known shape's `last_seen` is refreshed at most hourly.
+- Statistics cost one row per report, however many shapes: reports are merged into one row per
+  backend, environment and hour (`stats_pending`, `analysis/stats.ts`). Ten minutes after the
+  hour, the next report writes it out, 2 rows per shape (the row and its index entry); the
+  daily alarm does it for an app that went quiet. Reads add up both tables. A day of 4
+  processes reporting 100 shapes is 6,000 rows written, not 120,000.
+- A known shape's `last_seen` is refreshed at most daily.
 - Every request sent costs 1 row in the query history (plus its share of the trims).
 - Source context costs a row only for new or changed code; releases one row each.
 

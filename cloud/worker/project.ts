@@ -10,7 +10,9 @@
 // issue seen again comes back flagged as regressed (see issues/reopen.ts), an ignored one stays
 // ignored. SDKs send a problem once per window and count the requests they held back; the
 // counts go to the issues seen on the same route (`issue_routes`), so totals cover every
-// request. Each backend has its own ORM, releases and source code.
+// request. Each backend has its own ORM, releases and source code. Statistics are merged into
+// one row per hour being counted (`stats_pending`, see analysis/stats.ts) and get a row per
+// statement shape once it's over; reads add up both.
 // It also keeps what fixing an issue takes (`issueContext`: the code around it when the SDK
 // sends source context, the request it was last seen in), the releases each environment
 // reported (for `regressions`), and the latest AI suggestion per issue.
@@ -57,6 +59,7 @@ import {
 import { type Envelope, SmtpError, type SmtpServer, sendMail } from './alerts/smtp'
 import { dial } from './alerts/socket'
 import { type ReleaseSeen, type ShapeTotals, comparison, judge } from './analysis/regressions'
+import { MAX_PENDING_SHAPES, type Shapes, hourOf, merge, openHour } from './analysis/stats'
 import { digest } from './core'
 import { randomHex, sameSecret } from './http'
 import { cameBack } from './issues/reopen'
@@ -209,6 +212,13 @@ const SCHEMA = `
     rows REAL NOT NULL,
     PRIMARY KEY (backend, environment, fingerprint, hour)
   );
+  CREATE TABLE IF NOT EXISTS stats_pending (
+    backend TEXT NOT NULL,
+    environment TEXT NOT NULL,
+    hour INTEGER NOT NULL,
+    shapes_json TEXT NOT NULL,
+    PRIMARY KEY (backend, environment, hour)
+  ) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS alert_queue (
     id INTEGER PRIMARY KEY,
     issue_id INTEGER NOT NULL,
@@ -221,6 +231,27 @@ const SCHEMA = `
   );
   CREATE TABLE IF NOT EXISTS alert_sent (issue_id INTEGER PRIMARY KEY, at INTEGER NOT NULL);
 `
+
+/** The hours still being counted, as rows of `query_stats`. `first`: 0 when the hour has a row there too (a report came late). */
+const PENDING_STATS = `(
+  SELECT p.backend, p.environment, j.key AS fingerprint, p.hour, json_extract(j.value, '$[0]') AS calls,
+    json_extract(j.value, '$[1]') AS total_ms, json_extract(j.value, '$[2]') AS max_ms,
+    json_extract(j.value, '$[3]') AS errors, json_extract(j.value, '$[4]') AS rows,
+    NOT EXISTS (SELECT 1 FROM query_stats w WHERE w.backend = p.backend AND w.environment = p.environment
+      AND w.fingerprint = j.key AND w.hour = p.hour) AS first
+  FROM stats_pending p, json_each(p.shapes_json) j
+)`
+
+/**
+ * Statistics per shape: `totals` (aggregates of the rows `s` matching `where`) of the hours
+ * written out and of those still being counted, one row each, for the caller to add up.
+ * Summed apart, the first follow their index; through a plain union, every row is sorted.
+ */
+function statsPerShape(totals: string, where: string): string {
+  const from = (rows: string) =>
+    `SELECT s.backend, s.environment, s.fingerprint, ${totals} FROM ${rows} s WHERE ${where} GROUP BY s.backend, s.environment, s.fingerprint`
+  return `(${from('(SELECT *, 1 AS first FROM query_stats)')} UNION ALL ${from(PENDING_STATS)})`
+}
 
 /**
  * Before backends, a project had one DSN key and its rows no backend. These tables' keys
@@ -799,10 +830,13 @@ export class Project extends DurableObject<Env> {
   }
 
   private recordStats(b: string, d: Digest) {
-    const now = new Date().toISOString()
-    // Rows written are the free plan's scarcest resource: a known shape's `last_seen`
-    // is refreshed at most hourly (a skipped upsert writes nothing).
-    const stale = new Date(Date.now() - HOUR_MS).toISOString()
+    if (d.stats.length === 0) return
+    const nowMs = Date.now()
+    const now = new Date(nowMs).toISOString()
+    // Rows written are the free plan's scarcest resource: a known shape's `last_seen` is
+    // refreshed at most daily (a skipped upsert writes nothing); its latest hour says the rest.
+    const stale = new Date(nowMs - 24 * HOUR_MS).toISOString()
+    const hours = new Map<number, typeof d.stats>()
     for (const s of d.stats) {
       this.sql.exec(
         `INSERT INTO query_shapes (backend, environment, fingerprint, sample_sql, kind, tables_json, last_seen)
@@ -818,23 +852,54 @@ export class Project extends DurableObject<Env> {
         now,
         stale,
       )
+      const hour = hourOf(s.start, nowMs)
+      const rows = hours.get(hour)
+      if (rows) rows.push(s)
+      else hours.set(hour, [s])
+    }
+    for (const [hour, rows] of hours) {
+      const pending = this.sql
+        .exec<{ shapes_json: string }>(
+          'SELECT shapes_json FROM stats_pending WHERE backend = ? AND environment = ? AND hour = ?',
+          b,
+          d.environment,
+          hour,
+        )
+        .toArray()[0]
+      const shapes = merge(pending ? (JSON.parse(pending.shapes_json) as Shapes) : {}, rows)
       this.sql.exec(
-        `INSERT INTO query_stats (backend, environment, fingerprint, hour, calls, total_ms, max_ms, errors, rows)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (backend, environment, fingerprint, hour) DO UPDATE SET
-           calls = calls + excluded.calls, total_ms = total_ms + excluded.total_ms,
-           max_ms = MAX(max_ms, excluded.max_ms), errors = errors + excluded.errors, rows = rows + excluded.rows`,
+        'INSERT OR REPLACE INTO stats_pending (backend, environment, hour, shapes_json) VALUES (?, ?, ?, ?)',
         b,
         d.environment,
-        s.fingerprint,
-        Math.floor(s.start / HOUR_MS),
-        s.calls,
-        s.totalMs,
-        s.maxMs,
-        s.errors,
-        s.rows,
+        hour,
+        JSON.stringify(shapes),
       )
+      if (Object.keys(shapes).length >= MAX_PENDING_SHAPES) this.writeOutStats(hour, hour + 1)
     }
+    this.writeOutStats(0, openHour(nowMs))
+  }
+
+  /** Give the shapes counted in the hours from `from` up to `to` (not included) their rows. Runs in a transaction. */
+  private writeOutStats(from: number, to: number) {
+    const pending = this.sql.exec('SELECT * FROM stats_pending WHERE hour >= ? AND hour < ?', from, to).toArray()
+    if (pending.length === 0) return
+    for (const p of pending) {
+      for (const [fingerprint, totals] of Object.entries(JSON.parse(String(p.shapes_json)) as Shapes)) {
+        this.sql.exec(
+          `INSERT INTO query_stats (backend, environment, fingerprint, hour, calls, total_ms, max_ms, errors, rows)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (backend, environment, fingerprint, hour) DO UPDATE SET
+             calls = calls + excluded.calls, total_ms = total_ms + excluded.total_ms,
+             max_ms = MAX(max_ms, excluded.max_ms), errors = errors + excluded.errors, rows = rows + excluded.rows`,
+          p.backend,
+          p.environment,
+          fingerprint,
+          p.hour,
+          ...totals,
+        )
+      }
+    }
+    this.sql.exec('DELETE FROM stats_pending WHERE hour >= ? AND hour < ?', from, to)
   }
 
   /** When each backend's environment first reported each release: the baselines of `regressions`. */
@@ -874,6 +939,8 @@ export class Project extends DurableObject<Env> {
   async alarm(): Promise<void> {
     if (Date.now() >= Number(this.meta('housekeeping_at') ?? 0)) {
       const cutoff = Math.floor(Date.now() / HOUR_MS) - STATS_RETENTION_HOURS
+      // Hours of an app that went quiet: no report came to write them out.
+      this.ctx.storage.transactionSync(() => this.writeOutStats(0, openHour(Date.now())))
       this.sql.exec('DELETE FROM query_stats WHERE hour < ?', cutoff)
       this.sql.exec('DELETE FROM sources WHERE rowid NOT IN (SELECT rowid FROM sources ORDER BY updated_at DESC LIMIT ?)', SOURCES_KEPT)
       this.sql.exec('DELETE FROM requests WHERE at < ?', new Date(Date.now() - HISTORY_DAYS * 24 * HOUR_MS).toISOString())
@@ -1170,10 +1237,13 @@ export class Project extends DurableObject<Env> {
       .exec(
         `SELECT s.backend, s.fingerprint, MIN(q.sample_sql) AS sample_sql, MIN(q.kind) AS kind, MIN(q.tables_json) AS tables_json,
                 SUM(s.calls) AS calls, SUM(s.total_ms) AS total_ms, MAX(s.max_ms) AS max_ms, SUM(s.errors) AS errors,
-                SUM(s.rows) AS rows, MAX(q.last_seen) AS last_seen
-         FROM query_stats s JOIN query_shapes q USING (backend, environment, fingerprint)
-         WHERE (?1 IS NULL OR s.environment = ?1) AND s.hour >= ?2 AND (?4 IS NULL OR s.fingerprint = ?4)
-           AND (?5 IS NULL OR s.backend = ?5)
+                SUM(s.rows) AS rows, MAX(q.last_seen) AS last_seen, MAX(s.last_hour) AS last_hour
+         FROM ${statsPerShape(
+           `SUM(s.calls) AS calls, SUM(s.total_ms) AS total_ms, MAX(s.max_ms) AS max_ms, SUM(s.errors) AS errors,
+            SUM(s.rows) AS rows, MAX(s.hour) AS last_hour`,
+           `(?1 IS NULL OR s.environment = ?1) AND s.hour >= ?2 AND (?4 IS NULL OR s.fingerprint = ?4)
+            AND (?5 IS NULL OR s.backend = ?5)`,
+         )} s JOIN query_shapes q USING (backend, environment, fingerprint)
          GROUP BY s.backend, s.fingerprint ORDER BY SUM(s.total_ms) DESC LIMIT ?3`,
         q.environment,
         since,
@@ -1197,7 +1267,7 @@ export class Project extends DurableObject<Env> {
           maxMs: Number(r.max_ms),
           errors: Number(r.errors),
           rows: Number(r.rows),
-          lastSeen: String(r.last_seen),
+          lastSeen: [String(r.last_seen), new Date(Number(r.last_hour) * HOUR_MS).toISOString()].sort()[1],
         }
       })
   }
@@ -1268,16 +1338,19 @@ export class Project extends DurableObject<Env> {
     const shapes = this.sql
       .exec(
         `SELECT s.fingerprint, MIN(q.sample_sql) AS sample_sql, MIN(q.kind) AS kind, MIN(q.tables_json) AS tables_json,
-           SUM(CASE WHEN s.hour < ?3 THEN s.calls ELSE 0 END) AS b_calls,
-           SUM(CASE WHEN s.hour < ?3 THEN s.total_ms ELSE 0 END) AS b_ms,
-           SUM(CASE WHEN s.hour < ?3 THEN s.errors ELSE 0 END) AS b_errors,
-           SUM(CASE WHEN s.hour < ?3 THEN 1 ELSE 0 END) AS b_hours,
-           SUM(CASE WHEN s.hour >= ?4 THEN s.calls ELSE 0 END) AS a_calls,
-           SUM(CASE WHEN s.hour >= ?4 THEN s.total_ms ELSE 0 END) AS a_ms,
-           SUM(CASE WHEN s.hour >= ?4 THEN s.errors ELSE 0 END) AS a_errors,
-           SUM(CASE WHEN s.hour >= ?4 THEN 1 ELSE 0 END) AS a_hours
-         FROM query_stats s JOIN query_shapes q USING (backend, environment, fingerprint)
-         WHERE s.environment = ?1 AND s.hour >= ?2 AND (s.hour < ?3 OR s.hour >= ?4) AND s.backend = ?5
+           SUM(b_calls) AS b_calls, SUM(b_ms) AS b_ms, SUM(b_errors) AS b_errors, SUM(b_hours) AS b_hours,
+           SUM(a_calls) AS a_calls, SUM(a_ms) AS a_ms, SUM(a_errors) AS a_errors, SUM(a_hours) AS a_hours
+         FROM ${statsPerShape(
+           `SUM(CASE WHEN s.hour < ?3 THEN s.calls ELSE 0 END) AS b_calls,
+            SUM(CASE WHEN s.hour < ?3 THEN s.total_ms ELSE 0 END) AS b_ms,
+            SUM(CASE WHEN s.hour < ?3 THEN s.errors ELSE 0 END) AS b_errors,
+            SUM(CASE WHEN s.hour < ?3 THEN s.first ELSE 0 END) AS b_hours,
+            SUM(CASE WHEN s.hour >= ?4 THEN s.calls ELSE 0 END) AS a_calls,
+            SUM(CASE WHEN s.hour >= ?4 THEN s.total_ms ELSE 0 END) AS a_ms,
+            SUM(CASE WHEN s.hour >= ?4 THEN s.errors ELSE 0 END) AS a_errors,
+            SUM(CASE WHEN s.hour >= ?4 THEN s.first ELSE 0 END) AS a_hours`,
+           's.environment = ?1 AND s.hour >= ?2 AND (s.hour < ?3 OR s.hour >= ?4) AND s.backend = ?5',
+         )} s JOIN query_shapes q USING (backend, environment, fingerprint)
          GROUP BY s.fingerprint`,
         environment,
         c.beforeFrom,

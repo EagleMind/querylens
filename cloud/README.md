@@ -157,7 +157,9 @@ Object requests and 100,000 SQLite rows written a day.
 - **Writes.** Every request sent writes 1 row to the query history. A request with findings
   also writes 3 rows per finding: the issue, the event, and pruning old events. The SDK sends the same problem on the same route once per window
   (`resendMs` in the project settings, 10 minutes by default), and counts the requests it held
-  back: one more update per issue every 15 minutes. Statistics add one row per statement shape per minute (an upsert into the hour).
+  back: one more update per issue every 15 minutes. Statistics add one
+  row per report, however many statements it covers, and 2 per statement shape each hour: about
+  6,000 a day for 4 processes running 100 different statements.
 - **Live sampling** (`liveSampleRate` in the project settings) sends that share of
   problem-free production requests. They're stored in the query history like flagged ones.
   Development and other environments send them all.

@@ -83,3 +83,8 @@ export async function newProject() {
   await project.addBackend('api', KEY)
   return project
 }
+
+/** The project's storage, to look at or prepare rows directly. */
+export function sqlOf(project: Awaited<ReturnType<typeof newProject>>): SqlStorage {
+  return (project as unknown as { ctx: DurableObjectState }).ctx.storage.sql
+}
